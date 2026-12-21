@@ -1,0 +1,21 @@
+# Build intermediates
+build/
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.idb
+
+# Runtime logs, caches, local INI
+*.log
+*.cache
+*.ini
+
+# IDE / OS
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+.DS_Store
