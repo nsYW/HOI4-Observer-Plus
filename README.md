@@ -6,8 +6,6 @@
 
 ---
 
-### 中文简介
-
 你还在为退出观察者模式，而不能显示事件而苦恼吗？  
 你还在为观察者模式无法操纵 AI 而苦恼吗？  
 你还在为 `script_gui`（超事件、政策玩法 UI）无法关闭或开启而苦恼吗？  
@@ -22,8 +20,6 @@
 - **极简免配置**：直接将 [`dist/hoi4_observe+.dll`](dist/hoi4_observe+.dll) 放入游戏目录 `plugins/` 文件夹（由 `version.dll` 插件加载器引导），或运行 [`build.bat`](build.bat) 自行用 MSVC x64 编译。
 
 ---
-
-### English
 
 Still annoyed that exiting Observer Mode breaks event popups?  
 Still frustrated that you can't control AI countries while observing?  
