@@ -17,7 +17,7 @@
 - **观察者随心操控**：观察者模式下可直接点国策、科技、决议及各类 Mod 的 `script_gui` 按钮，支持顶栏一键切换 `玩家模式 ⇄ 观察者`，切回扮演国家自动修复事件不弹出 Bug。
 - **智能弹窗过滤**：按需拦截欢迎页/和平弹窗、超级事件、独立机制窗，同时保留顶栏嵌入式 HUD 与入口按钮。
 - **纯粹看海模式**：一键隐藏全部 HUD 与右下角眼球，自动切观察者并去战争迷雾，保留地图兵牌（支持 `0.6x ~ 1.65x` 实时缩放）与战斗气泡，顶栏自带**暂停 / 1~5 速控制**及**可展开 Top-16 全球伤亡榜**，按 `ESC` 秒还原。
-- **极简免配置**：直接将 [`dist/hoi4_observe+.dll`](dist/hoi4_observe+.dll) 放入游戏目录 `plugins/` 文件夹（由 `version.dll` 插件加载器引导），或运行 [`build.bat`](build.bat) 自行用 MSVC x64 编译。
+- **极简免配置**：直接将 [`dist/hoi4_observe+.dll`](dist/hoi4_observe+.dll) 放入游戏目录 `plugins/` 文件夹（由 `version.dll` 插件加载器引导）；自行编译请带子模块拉取 `git clone --recursive` 后运行 [`build.bat`](build.bat)（底层基于 [`sig_engine`](https://github.com/nsYW/sig_engine) 与 [`engine_core`](https://github.com/nsYW/engine_core)，采用 GPL-3.0 协议）。
 
 ---
 
@@ -32,4 +32,4 @@ Still stuck unable to close or toggle `script_gui` windows (Super Events, custom
 - **Full Observer Control**: Click focuses, techs, decisions, and modded `script_gui` buttons directly in Observer Mode; one-click `Player ⇄ Observer` toggle in the title bar with automatic fix for the vanilla missing-events bug when taking over a nation.
 - **Smart Popup Filtering**: Optionally filter welcome/peace popups, Super Events, and standalone mechanic panels while keeping embedded topbar HUDs and opener buttons intact.
 - **Pure Watch Mode**: Hide all HUDs & the floating eyeball in one click, auto-enter Observer Mode & toggle off Fog of War, keep map unit counters (live `0.6x – 1.65x` scaling) and combat bubbles visible, with built-in **Pause / Speed 1–5** controls and an expandable **Top-16 Global Casualties Leaderboard** (`ESC` restores everything).
-- **Drop-in Usage**: Copy [`dist/hoi4_observe+.dll`](dist/hoi4_observe+.dll) into your game's `plugins/` folder (loaded by a `version.dll` plugin loader), or compile from source with MSVC x64 via [`build.bat`](build.bat).
+- **Drop-in Usage**: Copy [`dist/hoi4_observe+.dll`](dist/hoi4_observe+.dll) into your game's `plugins/` folder (loaded by a `version.dll` plugin loader); to build from source, clone with `git clone --recursive` and run [`build.bat`](build.bat) (powered by [`sig_engine`](https://github.com/nsYW/sig_engine) & [`engine_core`](https://github.com/nsYW/engine_core), licensed under GPL-3.0).

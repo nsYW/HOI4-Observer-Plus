@@ -1,0 +1,6 @@
+[submodule "sdk/sig_engine"]
+	path = sdk/sig_engine
+	url = https://github.com/nsYW/sig_engine.git
+[submodule "sdk/engine_core"]
+	path = sdk/engine_core
+	url = https://github.com/nsYW/engine_core.git

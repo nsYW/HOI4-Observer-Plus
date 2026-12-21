@@ -1509,17 +1509,18 @@ static bool InstallDxgiHooks(HMODULE hMod) {
     if (SUCCEEDED(hr) && pSwap) {
         void** vtbl = *reinterpret_cast<void***>(pSwap);
         if (vtbl) {
-            bool h1 = HookEngine::InstallDetourAuto(g_DetourPresent, vtbl[8], &Hook_DXGI_Present);
+            bool h1 = HookEngine::InstallDetourAuto(g_DetourPresent, vtbl[8], &Hook_DXGI_Present, "DXGI::Present");
             if (h1) g_OrigPresentFn = g_DetourPresent.trampoline;
 
-            bool h2 = HookEngine::InstallDetourAuto(g_DetourResizeBuffers, vtbl[13], &Hook_DXGI_ResizeBuffers);
+            bool h2 = HookEngine::InstallDetourAuto(g_DetourResizeBuffers, vtbl[13], &Hook_DXGI_ResizeBuffers, "DXGI::ResizeBuffers");
             if (h2) g_OrigResizeFn = g_DetourResizeBuffers.trampoline;
 
-            const char* m1 = h1 ? (g_DetourPresent.isE9Chain ? "e9_chain" : "detour") : "none";
-            const char* m2 = h2 ? (g_DetourResizeBuffers.isE9Chain ? "e9_chain" : "detour") : "none";
+            const char* m1 = h1 ? (g_DetourPresent.isE9Chain ? "near5_e9_chain" : (g_DetourPresent.usedNear5 ? "near5" : "abs14")) : "none";
+            const char* m2 = h2 ? (g_DetourResizeBuffers.isE9Chain ? "near5_e9_chain" : (g_DetourResizeBuffers.usedNear5 ? "near5" : "abs14")) : "none";
 
             ok = h1 && h2;
             Log("[DX11] DXGI hooks installed: Present=%d(%s) ResizeBuffers=%d(%s)", (int)h1, m1, (int)h2, m2);
+            FlushLogs();
         }
     }
 

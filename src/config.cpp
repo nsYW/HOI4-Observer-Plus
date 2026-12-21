@@ -1,18 +1,28 @@
 #include "config.h"
+#include "async_log.h"
+#include "crash_dump.h"
 #include <cstdio>
 #include <cstdarg>
 #include <cstdlib>
 #include <fstream>
-#include <mutex>
 #include <ctime>
 
 namespace ObsPlus {
 
 Config g_Config;
 std::wstring g_PluginDir;
-static std::mutex g_LogMutex;
-static std::wstring g_LogPath;
 static std::wstring g_IniPath;
+static std::string  g_LogPathUtf8;
+static std::atomic<uint32_t> g_LogChannel{ eng::log::kInvalidChannel };
+
+static std::string WideToUtf8(const std::wstring& ws) {
+    if (ws.empty()) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
 
 static std::string Trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n");
@@ -43,34 +53,67 @@ void InitPaths(HMODULE hMod) {
     size_t slash = full.find_last_of(L"\\/");
     g_PluginDir = (slash != std::wstring::npos) ? full.substr(0, slash) : L".";
 
-    g_LogPath = g_PluginDir + L"\\hoi4_observe+.log";
+    std::wstring logPathW = g_PluginDir + L"\\hoi4_observe+.log";
     g_IniPath = g_PluginDir + L"\\hoi4_observe+.ini";
+    g_LogPathUtf8 = WideToUtf8(logPathW);
 
-    FILE* f = nullptr;
-    _wfopen_s(&f, g_LogPath.c_str(), L"w");
-    if (f) {
-        fprintf(f, "=== HOI4 Observer+ v1.0 Native Plugin Log ===\n");
-        fclose(f);
+    eng::log::InitAsyncLogger();
+    uint32_t ch = eng::log::RegisterChannel(g_LogPathUtf8.c_str());
+    g_LogChannel.store(ch, std::memory_order_release);
+    eng::log::StartBackgroundDrainThread();
+
+    if (ch != eng::log::kInvalidChannel) {
+        eng::log::AppendLine(ch, "=== HOI4 Observer+ v1.0 Native Plugin Log (sig_engine + engine_core) ===");
     }
 }
 
+void InitCrashDump() {
+    std::wstring dumpDir = g_PluginDir + L"\\dumps";
+    eng::diag::CrashDumpConfig cfg{};
+    cfg.dump_dir       = dumpDir.c_str();
+    cfg.file_prefix    = L"hoi4_observe_plus";
+    cfg.log_path       = g_LogPathUtf8.empty() ? nullptr : g_LogPathUtf8.c_str();
+    cfg.minidump_type  = 0u;
+    cfg.chain_previous = true;
+    eng::diag::InstallCrashDumpHandler(cfg);
+}
+
+void ShutdownCrashDump(bool processTerminating) {
+    eng::diag::UninstallCrashDumpHandler(processTerminating);
+}
+
 void Log(const char* fmt, ...) {
-    std::lock_guard<std::mutex> lk(g_LogMutex);
-    FILE* f = nullptr;
-    _wfopen_s(&f, g_LogPath.c_str(), L"a");
-    if (!f) return;
+    uint32_t ch = g_LogChannel.load(std::memory_order_acquire);
+    if (ch == eng::log::kInvalidChannel || !fmt) return;
 
     time_t now = time(nullptr);
     tm localTm = {};
     localtime_s(&localTm, &now);
-    fprintf(f, "[%02d:%02d:%02d] ", localTm.tm_hour, localTm.tm_min, localTm.tm_sec);
+
+    char line[1536];
+    int prefixLen = _snprintf_s(line, sizeof(line), _TRUNCATE,
+        "[%02d:%02d:%02d] ", localTm.tm_hour, localTm.tm_min, localTm.tm_sec);
+    if (prefixLen < 0) prefixLen = 0;
 
     va_list args;
     va_start(args, fmt);
-    vfprintf(f, fmt, args);
+    if (static_cast<size_t>(prefixLen) < sizeof(line) - 1) {
+        _vsnprintf_s(line + prefixLen, sizeof(line) - static_cast<size_t>(prefixLen), _TRUNCATE, fmt, args);
+    }
     va_end(args);
-    fprintf(f, "\n");
-    fclose(f);
+
+    eng::log::AppendLine(ch, line);
+}
+
+void FlushLogs() {
+    eng::log::FlushAll();
+}
+
+void ShutdownLogger(bool processTerminating) {
+    if (processTerminating) {
+        eng::log::NotifyProcessTerminating();
+    }
+    eng::log::ShutdownAsyncLogger(processTerminating);
 }
 
 void LoadConfig() {

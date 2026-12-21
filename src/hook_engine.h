@@ -1,7 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <cstdint>
-#include <vector>
+#include "sig_engine.h"
 
 namespace HookEngine {
 
@@ -15,51 +15,46 @@ struct FuncBounds {
     uint8_t* end = nullptr;
 };
 
-ModuleRegion GetSection(HMODULE hMod, const char* secName);
-ModuleRegion GetTextSection(HMODULE hMod);
+// Host PE & cold-scan index lifecycle (backed by sig_engine::PeView, RttiIndex & PeCodeIndex)
+bool InitHostPe(HMODULE hExe);
+const sig_engine::PeView& GetHostPe();
+bool BuildColdScanIndices();
+void ReleaseColdScanIndices();
 
+ModuleRegion GetTextSection(HMODULE hMod);
 uint8_t* ScanPatternRange(uint8_t* start, size_t size, const char* idaPattern);
 uint8_t* ResolveRipRelative(uint8_t* instrAddr, int dispOffset, int instrLen);
 
-// PE .pdata lookup (works on any mapped PE image)
+// PE .pdata lookup via sig_engine::PeView
 FuncBounds FindFunctionBounds(HMODULE hMod, uint8_t* codeAddr);
 
-// MSVC x64 RTTI vftable lookup by class name (e.g. "CScriptedWindowManager") and subobject offset
+// O(1) MSVC x64 RTTI vftable lookup via sig_engine::RttiIndex (supports subobject offsets)
 void** FindVTableByRtti(HMODULE hMod, const char* className, uint32_t expectedOffset = 0);
 
-// Finds first RIP-relative LEA in .text referencing exact NUL-terminated ASCII string in .rdata
+// O(log N) RIP-relative LEA string XREF lookup via sig_engine::PeView + PeCodeIndex
 uint8_t* FindStringLeaXref(HMODULE hMod, const char* asciiStr);
 
-// Lightweight x64 instruction length decoder (returns 0 if unknown/unsupported)
-size_t DecodeInsnLen64(const uint8_t* p, bool* outIsRipRel = nullptr);
-
 struct Detour {
-    uint8_t* target = nullptr;
-    uint8_t* trampoline = nullptr;
-    uint8_t* relayPage = nullptr;
-    size_t stolenBytes = 0;
-    uint8_t origBytes[32] = {};
-    int32_t origE9Disp = 0;
-    bool isE9Chain = false;
-    bool installed = false;
+    uint8_t* target      = nullptr;
+    uint8_t* trampoline  = nullptr;
+    bool     isE9Chain   = false;
+    bool     usedNear5   = false;
+    bool     installed   = false;
 };
 
-// Installs a 14-byte x64 absolute jump detour with explicit stolenBytes.
-bool InstallDetour(Detour& d, void* targetFn, void* detourFn, size_t stolenBytes);
-
-// Automatically measures exact instruction boundary >= 14 bytes (rejects RIP-relative stolen insns).
-bool InstallDetourAuto(Detour& d, void* targetFn, void* detourFn);
-
+// Installs CET-safe, thread-suspended, W^X near5/abs14 detour via engine_core::perf_hook
+bool InstallDetourAuto(Detour& d, void* targetFn, void* detourFn, const char* name = "detour");
 void RemoveDetour(Detour& d);
 
 struct VTableHook {
-    void** vtbl = nullptr;
-    size_t index = 0;
-    void* origFn = nullptr;
-    bool installed = false;
+    void** vtbl      = nullptr;
+    size_t index     = 0;
+    void*  origFn    = nullptr;
+    bool   installed = false;
 };
 
-bool InstallVTableHook(VTableHook& h, void** vtbl, size_t index, void* hookFn);
+// Atomic CAS vtable slot hook via engine_core::perf_hook
+bool InstallVTableHook(VTableHook& h, void** vtbl, size_t index, void* hookFn, const char* name = "vtable");
 void RemoveVTableHook(VTableHook& h);
 
 } // namespace HookEngine

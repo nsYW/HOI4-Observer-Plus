@@ -33,7 +33,11 @@ extern Config g_Config;
 extern std::wstring g_PluginDir;
 
 void InitPaths(HMODULE hMod);
+void InitCrashDump();
+void ShutdownCrashDump(bool processTerminating);
 void Log(const char* fmt, ...);
+void FlushLogs();
+void ShutdownLogger(bool processTerminating);
 void LoadConfig();
 void SaveConfig();
 
