@@ -5,12 +5,11 @@
 #include <vector>
 
 namespace ObsPlus {
-
 enum class WinCategory {
-    EmbeddedHud = 0,      // embedded HUD / topbar / openers / mapicons
-    MiscPopup,            // root window: welcome / intro / startup / peace / closing / tips / nuke / alerts
-    SuperEvent,           // super_event / superevent / spevnt / sp_event / mod super events
-    IndependentPanel      // root window: Antarctica / US Election / Espionage / MD EU / TFR FBI / etc.
+    EmbeddedHud = 0,
+    MiscPopup,
+    SuperEvent,
+    IndependentPanel
 };
 
 struct NationCasualtyEntry {
@@ -72,21 +71,20 @@ enum class EngineFlagAction {
 bool InitHoi4Hooks();
 void ShutdownHoi4Hooks();
 
-// Lock-free atomic getters (100% safe to call from DX11 Present / WH_GETMESSAGE threads!)
 bool IsInActualMatch();
 bool IsPureWatchModeActive();
 bool IsGamePaused();
-int  GetGameSpeed();       // 1..5
+int  GetGameSpeed();
 bool HasTimeControls();
 void RequestSetGameSpeed(int speed1to5);
 void RequestObserveCountry(int32_t countryTag);
 int  GetEffectiveUnitCounterScalePct();
 void CycleUnitCounterScale();
-void StepUnitCounterScale(int delta); // +1 forward, -1 backward
+void StepUnitCounterScale(int delta);
 RuntimeStatus GetRuntimeStatus();
 WarWatchSnapshot GetWarWatchSnapshot();
 
 void RequestEngineFlagAction(EngineFlagAction action);
 void RequestForceRefreshAllWindows();
 
-} // namespace ObsPlus
+}

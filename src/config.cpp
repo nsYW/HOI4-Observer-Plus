@@ -11,7 +11,6 @@
 #include <algorithm>
 
 namespace ObsPlus {
-
 Config g_Config;
 std::wstring g_PluginDir;
 static std::wstring g_IniPath;
@@ -305,18 +304,16 @@ void SaveConfig() {
         if (!ofs.good()) return;
     }
 
-    // Atomic replacement prevents 0-byte INI truncation on crash or concurrent writes
     if (!MoveFileExW(tmpPath.c_str(), g_IniPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         MoveFileExW(tmpPath.c_str(), g_IniPath.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
 }
 
 void RequestSaveConfigAsync() {
-    // Queue lightweight threadpool work item so WH_GETMESSAGE never stalls on disk I/O
     QueueUserWorkItem([](LPVOID) -> DWORD {
         SaveConfig();
         return 0;
     }, nullptr, WT_EXECUTEDEFAULT);
 }
 
-} // namespace ObsPlus
+}

@@ -102,7 +102,6 @@ int main(int argc, char** argv) {
         return static_cast<uint32_t>((instr - base) + insnLen + d);
     };
 
-    // 1. Verify all 39 RTTI classes (core + views + commands + audio + map icons)
     struct RttiSpec { const char* cls; uint32_t off; };
     static const RttiSpec kAllRtti[] = {
         { "CScriptedWindowManager", 0 }, { "CScriptedWindow", 0x28 }, { "CInGameIdler", 0 },
@@ -130,7 +129,6 @@ int main(int argc, char** argv) {
         else printf("[MISS RTTI] %s (off 0x%X)\n", s.cls, s.off);
     }
 
-    // 2. Resolve 7 core contract functions
     uint32_t vtMgr = findVtbl("CScriptedWindowManager", 0);
     uint32_t rvaMgrUpdate = readVtSlot(vtMgr, 7);
     uint32_t rvaWinUpdate = 0;
@@ -197,7 +195,6 @@ int main(int argc, char** argv) {
     printf("[VERIFY] Core RVAs: MgrUpd=0x%X WinUpd=0x%X PostCmd=0x%X IsAI=0x%X GuiRec=0x%X ChgExec=0x%X DipCas=0x%X\n",
         rvaMgrUpdate, rvaWinUpdate, rvaPostCmd, rvaIsAiEval, rvaGuiRec, rvaChangePlayerExec, rvaDipGetCas);
 
-    // 3. Verify prologue patch safety on inline-hooked functions
     const uint32_t inlineRvas[] = { rvaWinUpdate, rvaPostCmd, rvaGuiRec };
     const char* inlineNames[]   = { "CScriptedWindow::Update", "CSession::PostCommand", "CGui::RenderRecursive" };
     for (int i = 0; i < 3; ++i) {
@@ -207,7 +204,6 @@ int main(int argc, char** argv) {
             inlineNames[i], inlineRvas[i], (int)st, po, pl);
     }
 
-    // 4. Optional BodyContract header generation
     if (dumpPath) {
         sig_engine::BodyContractDumpRow rows[] = {
             { "CScriptedWindow::Update",   "1", rvaWinUpdate,        0, 0, 0, 0, 0 },

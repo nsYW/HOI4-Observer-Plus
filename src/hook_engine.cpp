@@ -10,14 +10,12 @@
 #include <vector>
 
 namespace HookEngine {
-
 namespace {
-
 sig_engine::PeView    g_HostPe{};
 sig_engine::RttiIndex g_HostRtti{};
 bool                  g_HostRttiBuilt = false;
 
-} // namespace
+}
 
 ScopedCrossPluginHookLock::ScopedCrossPluginHookLock(DWORD timeoutMs) {
     wchar_t name[96];
@@ -41,7 +39,7 @@ bool InitHostPe(HMODULE hExe) {
     if (!hExe) return false;
     g_HostRttiBuilt = false;
     g_HostPe = {};
-    // Called from PluginMainThread (outside Loader Lock), so parallel scanning is safe
+
     bool ok = g_HostPe.InitFromMappedImage(reinterpret_cast<uintptr_t>(hExe), true);
     if (ok) {
         g_HostPe.allow_parallel = true;
@@ -112,7 +110,6 @@ uint8_t* ScanPatternRange(uint8_t* start, size_t size, const char* idaPattern) {
     }
     if (patLen == 0 || patLen > size) return nullptr;
 
-    // Pick first fixed byte as anchor for fast memchr skipping
     size_t anchorIdx = patLen;
     for (size_t i = 0; i < patLen; ++i) {
         if (msk[i]) { anchorIdx = i; break; }
@@ -256,7 +253,6 @@ bool InstallDetourAuto(Detour& d, void* targetFn, void* detourFn, const char* na
         }
     }
 
-    // Pass &d.trampoline directly so perf_hook publishes it + MemoryBarrier() BEFORE patching target bytes!
     void** trampSlot = const_cast<void**>(&d.trampoline);
     bool usedNear5 = false;
     bool ok = perf_hook::InstallInlineVerified(
@@ -269,7 +265,6 @@ bool InstallDetourAuto(Detour& d, void* targetFn, void* detourFn, const char* na
         &usedNear5,
         false);
 
-    // Fallback for foreign 5-byte E9 stubs (e.g. Steam Overlay / DXGI proxy) whose tail bytes aren't standard MSVC .pdata
     if (!ok && preExistingE9) {
         ok = perf_hook::InstallInlineAuto(
             name ? name : "detour_e9",
@@ -302,7 +297,7 @@ void RemoveDetour(Detour& d) {
     if (!d.installed || !d.target) return;
     perf_hook::UninstallPatchByTarget(reinterpret_cast<uintptr_t>(d.target));
     d.installed = false;
-    // Intentionally keep d.trampoline readable until process exit/quiescence to prevent UAF race on in-flight callers
+
 }
 
 bool InstallVTableHook(VTableHook& h, void** vtbl, size_t index, void* hookFn, const char* name) {
@@ -313,7 +308,6 @@ bool InstallVTableHook(VTableHook& h, void** vtbl, size_t index, void* hookFn, c
         return false;
     }
 
-    // Pass &h.origFn directly so perf_hook writes it + MemoryBarrier() BEFORE atomic CAS on vtable!
     void** origSlot = const_cast<void**>(&h.origFn);
     if (!perf_hook::InstallVTableHook(
             name ? name : "vtable",
@@ -336,4 +330,4 @@ void RemoveVTableHook(VTableHook& h) {
     h.installed = false;
 }
 
-} // namespace HookEngine
+}

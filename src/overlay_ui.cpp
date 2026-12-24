@@ -18,16 +18,6 @@
 #include <cmath>
 
 namespace ObsPlus {
-
-// ============================================================================
-// Native DirectX 11 In-Game Embedded Overlay (v1.0 — Studio-Grade Overhaul)
-// - Offline-precompiled DXBC shaders (zero d3dcompiler_47.dll runtime load!)
-// - High-DPI / 2K / 4K adaptive scaling with 2x GDI vector supersampling
-// - Full DX11 state hygiene (8 RTVs, Predicate, sRGB/HDR/Typeless, Device-Lost recovery)
-// - Zero-lag 1-frame state diffing, zero idle repaints, partial D3D11_BOX uploads
-// - Bulletproof WH_GETMESSAGE input (ESC repeat/up eat, drag ownership, child-HWND safe)
-// ============================================================================
-
 using PresentFn       = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain* pSwap, UINT SyncInterval, UINT Flags);
 using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain* pSwap, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags);
 using D3D11CreateDeviceAndSwapChainFn = HRESULT(WINAPI*)(
@@ -62,7 +52,6 @@ static std::mutex         g_DxMutex;
 static int                g_DxInitFailCount = 0;
 static uint64_t           g_LastDxInitFailMs = 0;
 
-// DX11 device & resources
 static IDXGISwapChain*           g_pSwapChain   = nullptr;
 static ID3D11Device*             g_pDevice      = nullptr;
 static ID3D11DeviceContext*      g_pContext     = nullptr;
@@ -87,7 +76,6 @@ static ID3D11Texture2D*          g_pWatchTex    = nullptr;
 static ID3D11ShaderResourceView* g_pWatchSRV    = nullptr;
 static int                       g_TexDibScale  = 1;
 
-// Offscreen GDI DIB surfaces (allocated at k*W x k*H where k = g_DibScale in {1, 2})
 static HDC      g_hPanelDC      = nullptr;
 static HBITMAP  g_hPanelBmp     = nullptr;
 static HGDIOBJ  g_hOldBmp       = nullptr;
@@ -106,12 +94,10 @@ static HFONT    g_hFontEn       = nullptr;
 static HFONT    g_hFontEnBold   = nullptr;
 static HFONT    g_hFontEnSmall  = nullptr;
 
-// Pre-baked 24x24 & 48x48 bilinear cosmic eye logos (computed ONCE!)
 static uint32_t g_BakedLogo24[24 * 24] = {};
 static uint32_t g_BakedLogo48[48 * 48] = {};
 static bool     g_LogoBaked = false;
 
-// Game window, viewport & adaptive DPI scale
 static HMODULE          g_hSelfMod    = nullptr;
 static HWND             g_hGameWnd    = nullptr;
 static HHOOK            g_hGetMsgHook = nullptr;
@@ -119,11 +105,10 @@ static std::atomic<int> g_VpW{ 1920 };
 static std::atomic<int> g_VpH{ 1080 };
 static std::atomic<float> g_UiScale{ 1.0f };
 
-// UI interactive state (protected by g_UiMutex)
 static std::mutex g_UiMutex;
 static bool g_PanelOpen        = false;
 static bool g_PanelPosInited   = false;
-static int  g_PanelX           = 60;  // In logical UI coordinates
+static int  g_PanelX           = 60;
 static int  g_PanelY           = 80;
 static bool g_DraggingPanel    = false;
 static int  g_DragOffX         = 0, g_DragOffY = 0;
@@ -136,12 +121,11 @@ static int  g_BtnDragStartX    = 0, g_BtnDragStartY = 0;
 static int  g_BtnStartPosX     = 0, g_BtnStartPosY  = 0;
 static int  g_BtnCurX          = -1, g_BtnCurY      = -1;
 
-// Input ownership & ESC repeat/keyup guard
 static bool g_OverlayOwnsLBtn  = false;
 static bool g_OverlayOwnsRBtn  = false;
 static bool g_EatNextEscUp     = false;
 
-static int  g_MouseX           = -1, g_MouseY = -1; // Logical UI coordinates
+static int  g_MouseX           = -1, g_MouseY = -1;
 static int  g_LastPanelHoverId = 0;
 static int  g_LastWatchHoverId = 0;
 static int  g_LastBoardRowHov  = -1;
@@ -160,7 +144,6 @@ static std::vector<int32_t> g_LastBoardTags;
 
 static RuntimeStatus g_CachedStatus;
 
-// Shared Panel Hitboxes (logical coordinates: kPanelW = 360, kPanelH = 208)
 static constexpr UiRect g_RcTitleBar  = { 0,   0, 162, 36 };
 static constexpr UiRect g_RcModeBadge = { 164, 7, 108, 22 };
 static constexpr UiRect g_RcLangBtn   = { 278, 7, 42,  22 };
@@ -176,18 +159,17 @@ static constexpr UiRect g_RcPureWatch = { 14,  158, 146, 32 };
 static constexpr UiRect g_RcQuickFow  = { 166, 158, 84,  32 };
 static constexpr UiRect g_RcQuickHai  = { 256, 158, 90,  32 };
 
-// Shared Pure Watch Bar Hitboxes (bar-local logical coordinates: kWatchBarW = 868)
 static constexpr UiRect kWatchRcText   = { 12,  0, 362, kWatchBarH };
 static constexpr UiRect kWatchRcPause  = { 378, 6, 54,  24 };
 static constexpr int    kWatchSpdX0    = 436;
 static constexpr int    kWatchSpdStep  = 21;
 static constexpr int    kWatchSpdW     = 19;
-static constexpr UiRect kWatchRcAuto   = { 544, 6, 26,  24 }; // Auto-Unpause toggle
-static constexpr UiRect kWatchRcBoard  = { 574, 6, 74,  24 }; // Top-16 List (Right-click = Cumulative toggle)
-static constexpr UiRect kWatchRcScale  = { 652, 6, 82,  24 }; // Counter scale (L=+1, R=-1)
-static constexpr UiRect kWatchRcHide   = { 738, 6, 40,  24 }; // Auto-Hide cinema peek toggle
-static constexpr UiRect kWatchRcExit   = { 782, 6, 78,  24 }; // Exit (ESC)
-static constexpr UiRect kWatchRcCumul  = { 12,  kWatchBarH + 4, 152, 18 }; // Active vs Cumulative toggle inside board
+static constexpr UiRect kWatchRcAuto   = { 544, 6, 26,  24 };
+static constexpr UiRect kWatchRcBoard  = { 574, 6, 74,  24 };
+static constexpr UiRect kWatchRcScale  = { 652, 6, 82,  24 };
+static constexpr UiRect kWatchRcHide   = { 738, 6, 40,  24 };
+static constexpr UiRect kWatchRcExit   = { 782, 6, 78,  24 };
+static constexpr UiRect kWatchRcCumul  = { 12,  kWatchBarH + 4, 152, 18 };
 
 static bool IsEnglishUi() {
     int lang = g_Config.language.load(std::memory_order_relaxed);
@@ -214,7 +196,7 @@ static float ComputeAdaptiveUiScale(int vpW, int vpH, HWND hwnd) {
     float s = std::max(dpiScale, resScale);
     if (s < 0.85f) s = 0.85f;
     if (s > 1.85f) s = 1.85f;
-    // Never let the Watch bar overflow narrow windows (e.g. 800x600 / 1280x720)!
+
     float maxFitW = static_cast<float>(std::max(320, vpW - 16)) / static_cast<float>(kWatchBarW);
     if (s > maxFitW) s = std::max(0.65f, maxFitW);
     return s;
@@ -281,7 +263,6 @@ static void GetButtonRect(int& outX, int& outY) {
             x = static_cast<int>(std::lround(nx * std::max(1, lw - kEldritchBtnSize)));
             y = static_cast<int>(std::lround(ny * std::max(1, lh - kEldritchBtnSize)));
         } else {
-            // Backward-compatible migration from legacy raw-pixel FloatBtnX/Y
             int lx = g_Config.floatBtnX.load(std::memory_order_relaxed);
             int ly = g_Config.floatBtnY.load(std::memory_order_relaxed);
             if (lx >= 0 && ly >= 0) {
@@ -338,9 +319,6 @@ static int ComputePanelHoverId(int lx, int ly) {
     return 0;
 }
 
-// ============================================================================
-// GDI Grayscale-AA Vector Helpers, Pre-Baked Logo & Analytical Rounded Borders
-// ============================================================================
 static void BakeLogoBitmap(uint32_t* outPixels, int dstSize) {
     for (int y = 0; y < dstSize; ++y) {
         float fy = (y + 0.5f) * (static_cast<float>(kEldritchBtnSize) / static_cast<float>(dstSize)) - 0.5f;
@@ -398,7 +376,6 @@ static void InitGdiSurfaces(int dibScale) {
     }
 
     if (!g_hFontZh) {
-        // ANTIALIASED_QUALITY avoids ClearType RGB subpixel fringing on alpha-blended DX11 surfaces!
         auto mkFont = [](int h, int weight, const wchar_t* face) {
             return CreateFontW(h, 0, 0, 0, weight, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
@@ -429,7 +406,6 @@ static void InitGdiSurfaces(int dibScale) {
         oldBmp = SelectObject(dc, bmp);
         ReleaseDC(nullptr, hScr);
 
-        // Use stock DC_BRUSH / DC_PEN (zero per-rect GDI handle churn!)
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SelectObject(dc, GetStockObject(DC_PEN));
         if (dibScale > 1) {
@@ -459,7 +435,6 @@ static void DrawTextRect(HDC hdc, const UiRect& r, const wchar_t* txt, COLORREF 
     SelectObject(hdc, of);
 }
 
-// Analytical SDF rounded border + crisp AA edge + premultiplied alpha (no cut-off corners!)
 static void ApplyRoundedBorderPremultAlpha(uint32_t* bits, int w, int h, float rad, int baseAlpha,
                                            uint8_t brR, uint8_t brG, uint8_t brB, float borderPx) {
     const float halfW = w * 0.5f;
@@ -492,7 +467,6 @@ static void ApplyRoundedBorderPremultAlpha(uint32_t* bits, int w, int h, float r
             int g = static_cast<int>((px >> 8) & 0xFF);
             int b = static_cast<int>(px & 0xFF);
 
-            // Analytical 1px rounded border right inside the outer edge (follows corners seamlessly!)
             if (sdf > -(borderPx + 0.6f) && sdf <= 0.6f) {
                 float edgeBlend = 1.0f;
                 if (sdf < -borderPx) {
@@ -582,13 +556,11 @@ static void PaintAndUploadPanelTexture() {
 
     HDC hdc = g_hPanelDC;
 
-    // 1. Minimalist Card Background & Titlebar (border drawn analytically around rounded corners!)
     DrawBox(hdc, { 0, 0, kPanelW, kPanelH }, RGB(20, 24, 32), RGB(20, 24, 32));
     DrawBox(hdc, { 1, 1, kPanelW - 2, 36 }, RGB(27, 34, 46), RGB(44, 62, 82));
 
     DrawTextRect(hdc, { 36, 2, 126, 34 }, L"HOI4 Observer+", RGB(236, 244, 255), fBold, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    // Clickable Player <-> Observer badge
     bool badgeHov = g_RcModeBadge.Contains(localMx, localMy);
     bool canSwitch = g_CachedStatus.inGame && g_CachedStatus.hasObserveSwitch &&
                      (!g_CachedStatus.isObserver || g_CachedStatus.canSwitchToPlayer);
@@ -606,17 +578,14 @@ static void PaintAndUploadPanelTexture() {
     DrawBox(hdc, g_RcModeBadge, badgeBg, badgeBd);
     DrawTextRect(hdc, g_RcModeBadge, badgeTxt, badgeFg, fSm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // Language toggle (EN / 中文)
     bool langHov = g_RcLangBtn.Contains(localMx, localMy);
     DrawBox(hdc, g_RcLangBtn, langHov ? RGB(48, 68, 90) : RGB(34, 44, 58), langHov ? RGB(104, 198, 236) : RGB(68, 86, 108));
     DrawTextRect(hdc, g_RcLangBtn, en ? L"中文" : L"EN", RGB(224, 242, 255), g_hFontZhSmall, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // Close [X]
     bool closeHov = g_RcCloseBtn.Contains(localMx, localMy);
     DrawBox(hdc, g_RcCloseBtn, closeHov ? RGB(176, 48, 56) : RGB(38, 44, 56), closeHov ? RGB(230, 86, 94) : RGB(68, 78, 94));
     DrawTextRect(hdc, g_RcCloseBtn, L"×", RGB(242, 246, 252), fBold, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // 2. Four core toggles
     bool chkState[4] = {
         g_Config.unlockObserverCommands.load(std::memory_order_relaxed),
         g_Config.blockMiscPopups.load(std::memory_order_relaxed),
@@ -644,7 +613,6 @@ static void PaintAndUploadPanelTexture() {
         DrawBox(hdc, box, chkState[i] ? RGB(52, 162, 206) : RGB(18, 22, 30),
             chkState[i] ? RGB(108, 212, 248) : RGB(84, 96, 116));
         if (chkState[i]) {
-            // Crisp vector checkmark (no missing font glyph / tofu risk on any Windows locale!)
             SetDCPenColor(hdc, RGB(255, 255, 255));
             MoveToEx(hdc, box.x + 3, box.y + 7, nullptr);
             LineTo(hdc, box.x + 6, box.y + 11);
@@ -658,7 +626,6 @@ static void PaintAndUploadPanelTexture() {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
-    // 3. Bottom single action row: ★ Pure Watch Mode | FOW | HumanAI
     bool watchHov = g_RcPureWatch.Contains(localMx, localMy);
     DrawBox(hdc, g_RcPureWatch,
         watchHov ? RGB(42, 128, 158) : RGB(30, 96, 122),
@@ -690,7 +657,6 @@ static void PaintAndUploadPanelTexture() {
 
     GdiFlush();
 
-    // Composite pre-baked circular cosmic-eye logo over titlebar (zero bilinear math per repaint!)
     const int logoSz = 24 * ds;
     const uint32_t* logoSrc = (ds >= 2) ? g_BakedLogo48 : g_BakedLogo24;
     const int texW = kPanelW * ds;
@@ -714,9 +680,6 @@ static void PaintAndUploadPanelTexture() {
     g_pContext->UpdateSubresource(g_pPanelTex, 0, nullptr, g_pPanelBits, texW * 4, 0);
 }
 
-// ============================================================================
-// Pure Watch Mode Cinema Top War & Casualties Ticker + Expandable Top-16 Board
-// ============================================================================
 static void PaintAndUploadWatchBarTexture() {
     if (!g_pContext || !g_pWatchTex) return;
     const int ds = g_TexDibScale;
@@ -747,7 +710,6 @@ static void PaintAndUploadWatchBarTexture() {
     const int activeTexH = activeH * ds;
     std::memset(g_pWatchBits, 0, static_cast<size_t>(texW) * activeTexH * 4);
 
-    // Outer frame (analytical rounded border drawn at end!)
     DrawBox(hdc, { 0, 0, kWatchBarW, activeH }, RGB(16, 20, 28), RGB(16, 20, 28));
     if (showBoard) {
         DrawBox(hdc, { 1, 1, kWatchBarW - 2, kWatchBarH - 1 }, RGB(22, 28, 38), RGB(44, 68, 88));
@@ -784,7 +746,6 @@ static void PaintAndUploadWatchBarTexture() {
     int lx = g_MouseX - wx;
     int ly = g_MouseY - kWatchTopY;
 
-    // Pause / Play + 1~5 Speed Controls (pure lock-free atomic reads!)
     bool hasTime  = HasTimeControls();
     bool isPaused = hasTime ? IsGamePaused() : false;
     int  curSpeed = hasTime ? GetGameSpeed() : 3;
@@ -823,7 +784,6 @@ static void PaintAndUploadWatchBarTexture() {
             exact ? fBold : fSm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // Auto-Unpause Timelapse Button (⟳ / 续)
     bool autoOn  = g_Config.autoUnpausePureWatch.load(std::memory_order_relaxed);
     bool autoHov = hasTime && kWatchRcAuto.Contains(lx, ly);
     DrawBox(hdc, kWatchRcAuto,
@@ -832,7 +792,6 @@ static void PaintAndUploadWatchBarTexture() {
     DrawTextRect(hdc, kWatchRcAuto, en ? L"AFK" : L"续",
         autoOn ? RGB(224, 255, 236) : RGB(144, 160, 180), fSm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // Button: Expand / Collapse War Casualties Leaderboard
     bool boardHov = hasWars && (kWatchRcText.Contains(lx, ly) || kWatchRcBoard.Contains(lx, ly));
     DrawBox(hdc, kWatchRcBoard,
         !hasWars ? RGB(24, 28, 36) : (showBoard ? (boardHov ? RGB(74, 52, 60) : RGB(54, 42, 48)) : (boardHov ? RGB(46, 82, 108) : RGB(30, 44, 58))),
@@ -842,7 +801,6 @@ static void PaintAndUploadWatchBarTexture() {
         hasWars ? (showBoard ? RGB(255, 210, 210) : RGB(214, 240, 255)) : RGB(114, 124, 140),
         fSm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // Button: Live Unit Counter (兵牌) Scale (L=+1, R=-1)
     bool scaleHov = kWatchRcScale.Contains(lx, ly);
     int sp = GetEffectiveUnitCounterScalePct();
     wchar_t scaleTxt[32];
@@ -853,7 +811,6 @@ static void PaintAndUploadWatchBarTexture() {
         scaleHov ? RGB(126, 224, 255) : (sp != 100 ? RGB(88, 184, 220) : RGB(68, 86, 108)));
     DrawTextRect(hdc, kWatchRcScale, scaleTxt, RGB(214, 242, 255), fSm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // Button: Cinema Auto-Hide / Peek toggle
     bool hideOn  = g_Config.watchBarAutoHide.load(std::memory_order_relaxed);
     bool hideHov = kWatchRcHide.Contains(lx, ly);
     DrawBox(hdc, kWatchRcHide,
@@ -862,14 +819,11 @@ static void PaintAndUploadWatchBarTexture() {
     DrawTextRect(hdc, kWatchRcHide, en ? (hideOn ? L"Auto" : L"Pin") : (hideOn ? L"隐栏" : L"常驻"),
         hideOn ? RGB(224, 248, 255) : RGB(178, 198, 218), fSm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // Button: Exit Pure Watch Mode
     bool exitHov = kWatchRcExit.Contains(lx, ly);
     DrawBox(hdc, kWatchRcExit, exitHov ? RGB(48, 84, 108) : RGB(32, 50, 66), exitHov ? RGB(126, 224, 255) : RGB(84, 168, 204));
     DrawTextRect(hdc, kWatchRcExit, en ? L"Exit(ESC)" : L"退出(ESC)", RGB(206, 240, 255), fSm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    // Expandable 2-Column Top-16 War Casualties Leaderboard
     if (showBoard) {
-        // Mode switcher & click hint row
         bool cumHov = kWatchRcCumul.Contains(lx, ly);
         DrawBox(hdc, kWatchRcCumul,
             cumHov ? RGB(46, 72, 96) : RGB(26, 36, 48),
@@ -934,14 +888,10 @@ static void PaintAndUploadWatchBarTexture() {
     GdiFlush();
     ApplyRoundedBorderPremultAlpha(g_pWatchBits, texW, activeTexH, 10.0f * ds, 228, 76, 152, 190, 1.25f * ds);
 
-    // Partial subresource upload (only upload activeH rows instead of entire kWatchMaxH texture!)
     D3D11_BOX box = { 0, 0, 0, static_cast<UINT>(texW), static_cast<UINT>(activeTexH), 1 };
     g_pContext->UpdateSubresource(g_pWatchTex, 0, &box, g_pWatchBits, texW * 4, 0);
 }
 
-// ============================================================================
-// WH_GETMESSAGE Input Hook (Bulletproof Mouse Ownership + Repeat-Safe ESC)
-// ============================================================================
 static void ScreenClientToLogical(HWND msgHwnd, HWND gameHwnd, LPARAM lp, bool isScreenCoords, int& outX, int& outY) {
     POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
     if (isScreenCoords) {
@@ -988,7 +938,6 @@ static void ClearTransientHoverAndDrag() {
 static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (g_StopRequested.load(std::memory_order_relaxed)) return false;
 
-    // Reset hover/drag cleanly on focus loss or cursor leave
     if (msg == WM_KILLFOCUS || msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED ||
         msg == WM_MOUSELEAVE || (msg == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE)) {
         std::lock_guard<std::mutex> lk(g_UiMutex);
@@ -996,9 +945,6 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
         return false;
     }
 
-    // Repeat- & KeyUp-safe ESC handling:
-    //  - In Pure Watch Mode: ESC exits Pure Watch cleanly without leaking repeat/up to HOI4 Pause menu!
-    //  - Outside Pure Watch Mode: ESC dismisses our open settings card first if open!
     if (msg == WM_KEYUP && wParam == VK_ESCAPE && g_EatNextEscUp) {
         g_EatNextEscUp = false;
         return true;
@@ -1006,7 +952,7 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
     if (msg == WM_KEYDOWN && wParam == VK_ESCAPE) {
         const bool isRepeat = (lParam & 0x40000000) != 0;
         if (g_EatNextEscUp && isRepeat) {
-            return true; // Swallow auto-repeat ESC while held
+            return true;
         }
         if (!isRepeat && IsInActualMatch()) {
             if (IsPureWatchModeActive()) {
@@ -1343,13 +1289,13 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
             }
             return true;
         }
-        // Only swallow LBUTTONUP if the overlay owned LBUTTONDOWN (never break HOI4 map box-select!)
+
         if (owned) return true;
     }
     else if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK) {
         if (overWatchScale) {
             g_OverlayOwnsRBtn = true;
-            StepUnitCounterScale(-1); // Right-click steps counter scale backward!
+            StepUnitCounterScale(-1);
             g_WatchBarDirty = true;
             return true;
         }
@@ -1391,9 +1337,6 @@ static LRESULT CALLBACK Hook_GetMsgProc(int code, WPARAM wParam, LPARAM lParam) 
     return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
-// ============================================================================
-// DX11 Resources & Per-Frame Rendering (Zero d3dcompiler, Full State Hygiene)
-// ============================================================================
 static void ReleaseRTV() {
     if (g_pRTV) { g_pRTV->Release(); g_pRTV = nullptr; }
 }
@@ -1475,7 +1418,6 @@ static bool EnsureRTV(IDXGISwapChain* pSwap) {
         CreateOverlayTextures(wantDibScale);
     }
 
-    // Handle TYPELESS, sRGB, and HDR scRGB backbuffers cleanly!
     g_IsHdrScrgb = (bbDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || bbDesc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS);
     D3D11_RENDER_TARGET_VIEW_DESC rtvDesc = {};
     rtvDesc.ViewDimension = (bbDesc.SampleDesc.Count > 1) ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
@@ -1548,7 +1490,6 @@ static bool InitDx11ForSwapChain(IDXGISwapChain* pSwap) {
     g_hGameWnd = sd.OutputWindow;
     g_pSwapChain = pSwap;
 
-    // Precompiled DXBC shaders — ZERO d3dcompiler_47.dll load or runtime compile hitch!
     g_pDevice->CreateVertexShader(kOverlayVSBytecode, sizeof(kOverlayVSBytecode), nullptr, &g_pVS);
     g_pDevice->CreatePixelShader(kOverlayPSSdrBytecode, sizeof(kOverlayPSSdrBytecode), nullptr, &g_pPSSdr);
     g_pDevice->CreatePixelShader(kOverlayPSHdrBytecode, sizeof(kOverlayPSHdrBytecode), nullptr, &g_pPSHdr);
@@ -1635,7 +1576,7 @@ static void DrawQuad(ID3D11ShaderResourceView* srv, int vpW, int vpH, float x, f
 
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (FAILED(g_pContext->Map(g_pVB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-        return; // Never draw stale/undefined vertices if Map fails!
+        return;
     }
     auto* v = reinterpret_cast<QuadVertex*>(mapped.pData);
     v[0] = { x0, y0, 0.0f, 0.0f };
@@ -1660,7 +1601,7 @@ static HRESULT STDMETHODCALLTYPE Hook_DXGI_Present(IDXGISwapChain* pSwap, UINT S
 
     {
         std::lock_guard<std::mutex> dxLk(g_DxMutex);
-        // Detect SwapChain replacement (display mode / fullscreen toggle) & re-init cleanly!
+
         if (g_DxInitialized.load() && pSwap != g_pSwapChain) {
             ID3D11Texture2D* pProbe = nullptr;
             if (SUCCEEDED(pSwap->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&pProbe))) && pProbe) {
@@ -1726,7 +1667,7 @@ static HRESULT STDMETHODCALLTYPE Hook_DXGI_Present(IDXGISwapChain* pSwap, UINT S
                     ClampPanelPos();
                     px = g_PanelX;
                     py = g_PanelY;
-                    // 1-frame instant state reaction with ZERO idle repaints!
+
                     RuntimeStatus liveSt = GetRuntimeStatus();
                     if (liveSt != g_CachedStatus) {
                         g_CachedStatus = liveSt;
@@ -1740,7 +1681,6 @@ static HRESULT STDMETHODCALLTYPE Hook_DXGI_Present(IDXGISwapChain* pSwap, UINT S
             }
 
             if (drawBtn || drawPanel || drawWatchBar) {
-                // Full DX11 pipeline state save (all 8 RTVs + Predicate + RS/OM/IA/Shaders/Samplers)
                 ID3D11RenderTargetView* oldRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
                 ID3D11DepthStencilView* oldDSV = nullptr;
                 g_pContext->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRTVs, &oldDSV);
@@ -1812,7 +1752,6 @@ static HRESULT STDMETHODCALLTYPE Hook_DXGI_Present(IDXGISwapChain* pSwap, UINT S
                 g_pContext->HSSetShader(nullptr, nullptr, 0);
                 g_pContext->DSSetShader(nullptr, nullptr, 0);
 
-                // Pixel-sharp point sampling at 1:1 scale, smooth linear sampling when DPI-scaled
                 const bool exact1to1 = (std::fabs(uiScale - static_cast<float>(g_TexDibScale)) < 0.02f);
                 ID3D11SamplerState* smp = exact1to1 ? g_pSamplerPt : g_pSamplerLin;
                 g_pContext->PSSetSamplers(0, 1, &smp);
@@ -1836,7 +1775,6 @@ static HRESULT STDMETHODCALLTYPE Hook_DXGI_Present(IDXGISwapChain* pSwap, UINT S
                              std::floor(kPanelW * uiScale), std::floor(kPanelH * uiScale));
                 }
 
-                // Restore full DX11 pipeline state
                 g_pContext->PSSetShaderResources(0, 1, &oldSRV);
                 g_pContext->PSSetSamplers(0, 1, &oldSampler);
                 g_pContext->VSSetShader(oldVS, nullptr, 0);
@@ -1875,7 +1813,7 @@ static HRESULT STDMETHODCALLTYPE Hook_DXGI_Present(IDXGISwapChain* pSwap, UINT S
     }
 
     HRESULT hr = orig(pSwap, SyncInterval, Flags);
-    // Recover cleanly on GPU TDR / device lost!
+
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
         std::lock_guard<std::mutex> dxLk(g_DxMutex);
         if (pSwap == g_pSwapChain) {
@@ -1909,7 +1847,6 @@ static HRESULT STDMETHODCALLTYPE Hook_DXGI_ResizeBuffers(IDXGISwapChain* pSwap, 
 static bool InstallDxgiHooks(HMODULE hMod) {
     HMODULE hD3D11 = GetModuleHandleW(L"d3d11.dll");
     if (!hD3D11) {
-        // Detect DX9 / OpenGL mode cleanly instead of loading an unused d3d11.dll!
         if (GetModuleHandleW(L"d3d9.dll") || GetModuleHandleW(L"opengl32.dll")) {
             Log("[DX11] WARNING: HOI4 is running in DX9/OpenGL mode (d3d11.dll not loaded); DX11 overlay disabled. Switch HOI4 renderer to DirectX 11 in launcher.");
             return false;
@@ -1970,7 +1907,6 @@ static bool InstallDxgiHooks(HMODULE hMod) {
             if (ok) {
                 tx.Commit();
             } else {
-                // Atomic rollback so Present is NEVER left hooked without ResizeBuffers!
                 tx.Rollback();
                 g_DetourPresent.installed = false;
                 g_DetourResizeBuffers.installed = false;
@@ -2001,7 +1937,7 @@ void RunOverlayUiThread(HMODULE hMod) {
     if (g_StopRequested.load()) return;
 
     InstallDxgiHooks(hMod);
-    // Return cleanly — no idle Sleep(100) thread lingering for the rest of the game session!
+
 }
 
 void StopOverlayUiThread() {
@@ -2012,4 +1948,4 @@ void StopOverlayUiThread() {
     }
 }
 
-} // namespace ObsPlus
+}

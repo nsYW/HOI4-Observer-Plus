@@ -17,7 +17,6 @@
 #include <cmath>
 
 namespace ObsPlus {
-
 using ScriptedWinMgrUpdateFn   = void(__fastcall*)(void* pMgr);
 using ScriptedWinUpdateFn      = void(__fastcall*)(void* pWin, bool forceUpdate);
 using ScriptedWinClickFn       = void(__fastcall*)(void* pWin, void* pBtnNameStr);
@@ -41,19 +40,16 @@ static HookEngine::Detour     g_DetourGuiRenderRec;
 
 static HookEngine::VTableHook g_VtIsAiEval;
 
-// Expanded View & Command spoof hook slots (all optional / auto-sleeping)
 static constexpr size_t kMaxViewSpoofHooks = 16;
-static constexpr size_t kMaxCmdSpoofHooks  = 34; // 17 command classes x 2 (IsValid + Execute)
+static constexpr size_t kMaxCmdSpoofHooks  = 34;
 static HookEngine::VTableHook g_ViewSpoofHooks[kMaxViewSpoofHooks];
 static HookEngine::VTableHook g_CmdSpoofHooks[kMaxCmdSpoofHooks];
 static bool                   g_CmdHookIsExec[kMaxCmdSpoofHooks] = {};
 
-// Super Event Audio Mute hooks (CPlaySongEffect, CSoundEffect, CScopedPlaySongEffect, CScopedSoundEffect)
 static constexpr size_t kNumAudioHooks = 4;
 static HookEngine::VTableHook g_AudioHooks[kNumAudioHooks];
 static uint32_t               g_AudioStrOff[kNumAudioHooks] = {};
 
-// Dynamically resolved globals
 static volatile uint8_t*  g_pbHumanAI           = nullptr;
 static volatile uint8_t*  g_pbShowEvents        = nullptr;
 static volatile uint8_t*  g_pbFow               = nullptr;
@@ -69,14 +65,12 @@ static void**             g_VtNavalCombat       = nullptr;
 static std::atomic<uint64_t> g_LastInGameTickMs{ 0 };
 static std::atomic<DWORD>    g_MainThreadId{ 0 };
 
-// Switch Player <-> Observer & War Casualties dynamically resolved functions
 static ChangePlayerCtorFn      g_FnChangePlayerCtor    = nullptr;
 static ChangePlayerIsValidFn   g_FnChangePlayerIsValid = nullptr;
 static ChangePlayerExecFn      g_FnChangePlayerExec    = nullptr;
 static DipGetTotalCasualtiesFn g_FnDipGetCasualties    = nullptr;
 static SetGameSpeedFn          g_FnSetGameSpeed        = nullptr;
 
-// NDefines::NGraphics unit & combat visibility/zoom-distance boost floats (for Pure Watch Mode)
 static constexpr int kNumUnitFloatDefines = 9;
 static float* g_pUnitFloats[kNumUnitFloatDefines] = {};
 static float  g_OrigUnitFloats[kNumUnitFloatDefines] = {};
@@ -87,14 +81,13 @@ static uint8_t g_SavedShowEventsBeforePureWatch = 1;
 static bool   g_HasSavedShowEventsBeforePureWatch = false;
 static int32_t g_PureWatchAutoObservedTag = 0;
 static std::atomic<bool>    g_PureWatchMode{ false };
-static std::atomic<int>     g_PendingSetSpeed{ 0 }; // 1..5 (0 = none)
+static std::atomic<int>     g_PendingSetSpeed{ 0 };
 static std::atomic<int32_t> g_PendingObserveTag{ 0 };
 static std::atomic<bool>    g_UnitScaleWasActive{ false };
 static std::atomic<int32_t> g_LastPlayerTagBeforeObs{ 0 };
 static bool                 g_UserManualPausedInWatch = false;
 static uint64_t             g_LastAutoUnpauseMs = 0;
 
-// Lock-free main-thread state snapshot (zero cross-thread virtual calls!)
 static std::atomic<bool>    g_SnapInMatch{ false };
 static std::atomic<bool>    g_SnapIsObserver{ false };
 static std::atomic<bool>    g_SnapCanSwitchToPlayer{ false };
@@ -103,7 +96,6 @@ static std::atomic<int>     g_SnapGameSpeed{ 3 };
 static std::atomic<bool>    g_SnapFowEnabled{ true };
 static std::atomic<bool>    g_SnapHumanAiEnabled{ false };
 
-// Campaign cumulative casualties ledger (survives peace conferences!)
 struct CampaignCasRecord {
     int64_t lastActive = 0;
     int64_t archived   = 0;
@@ -115,7 +107,6 @@ static WarWatchSnapshot g_WarWatchSnap;
 static uint32_t         g_WarWatchGen = 0;
 static uint64_t         g_LastWarScanMs = 0;
 
-// 0-RVA Dynamically resolved struct offsets
 struct DynamicOffsets {
     uint32_t gsPlayerTag          = 0;
     uint32_t gsObservedTag        = 0;
@@ -170,13 +161,6 @@ struct ScopedSpoofHuman {
     }
 };
 
-// ============================================================================
-// Per-Command-Class Pause-Safe Forced Command Tracker
-// Solves ALL 3 edge cases simultaneously:
-//   1. Survives CSession::PostCommand serialization/deserialization (matches exact vtbl!)
-//   2. Survives arbitrary pause durations (decay timer ONLY runs while unpaused!)
-//   3. Zero cross-class AI hijack & immediate consumption on Execute!
-// ============================================================================
 struct ForcedCmdSlot {
     void**   vtbl            = nullptr;
     void*    lastDirectPtr   = nullptr;
@@ -258,7 +242,6 @@ static bool MatchForcedObserverCmd(void* pCmd, bool consumeOnExec) {
     return matched;
 }
 
-// Per-frame hoisted main-thread scalars & O(1) window pointer cache
 static std::atomic<bool>     g_FrameIsObserver{ false };
 static std::atomic<int32_t>  g_FrameObsTag{ 0 };
 static bool                  g_FrameWithinPanelGrace = false;
@@ -267,9 +250,9 @@ static std::atomic<uint32_t> g_UserOpenEpoch{ 1 };
 
 struct CachedWinMeta {
     void*       tmplPtr       = nullptr;
-    void*       guiWinPtr     = nullptr; // Secondary generation guard against mimalloc slab reuse!
+    void*       guiWinPtr     = nullptr;
     WinCategory category      = WinCategory::IndependentPanel;
-    int         customRule    = 0;       // +1 allow, -1 block, 0 auto
+    int         customRule    = 0;
     bool        hasName       = false;
     bool        isVisible     = false;
     bool        suppressed    = false;
@@ -278,7 +261,6 @@ struct CachedWinMeta {
 };
 static std::unordered_map<void*, CachedWinMeta> g_WinPtrCache;
 
-// Pending main-thread flag toggles (bitmask)
 static std::atomic<uint32_t> g_PendingFlagMask{ 0 };
 static std::atomic<bool>     g_PendingForceRefresh{ false };
 static std::atomic<uint64_t> g_PanelGraceUnpausedRemMs{ 0 };
@@ -311,7 +293,6 @@ static bool IsWordSep(char c) {
     return c == '\0' || c == '_' || c == '-' || c == ' ' || c == '.';
 }
 
-// Token-aware substring check: avoids false positives like "intro" matching "introduce" (BICE)!
 static bool ContainsToken(const char* s, const char* tok) {
     if (!s || !s[0] || !tok || !tok[0]) return false;
     const size_t tlen = std::strlen(tok);
@@ -330,7 +311,6 @@ static bool ContainsTokenAny(const char* a, const char* b, const char* tok) {
 }
 
 static WinCategory ClassifyWindow(const char* keyLow, const char* winLow, const char* parentLow, bool hasParent) {
-    // 1. Embedded HUD / Topbar / Openers / MapIcons (works even when hasParent == false for MD/EAWR/TFR root topbar HUDs!)
     static const char* kHudKeys[] = {
         "topbar", "top_bar", "opener", "open_the_", "open_startup",
         "_button", "_btn", "_mapicon", "mapicons"
@@ -341,7 +321,6 @@ static WinCategory ClassifyWindow(const char* keyLow, const char* winLow, const 
         }
     }
 
-    // 2. Category 3: Super Events (checked across BOTH key and window_name! Covers TNO, MD, KR, TFR, EAWR, RF)
     static const char* kSuperKeys[] = {
         "super_event", "superevent", "spevnt", "sp_event",
         "death_certificate_letter", "mission_passed", "rousseau_victory", "nine_angels_coup"
@@ -352,8 +331,6 @@ static WinCategory ClassifyWindow(const char* keyLow, const char* winLow, const 
         }
     }
 
-    // 3. Embedded sub-widgets attached to a vanilla/mod parent window (e.g. TNO_custom_volunteers_cap_popup -> send_volunteers)
-    //    Unless the parent itself is a startup/welcome/intro menu!
     if (hasParent) {
         bool parentIsStartup = parentLow && parentLow[0] &&
             (std::strstr(parentLow, "startup") != nullptr ||
@@ -364,7 +341,6 @@ static WinCategory ClassifyWindow(const char* keyLow, const char* winLow, const 
         }
     }
 
-    // 4. Category 2: Misc blocking popups (welcome/intro/peace/closing/nuke/tips/alerts)
     static const char* kMiscKeys[] = {
         "welcome", "startup_menu", "startup_screen", "start_menu", "splash",
         "closing_screen", "peace_popup", "nuke_popup", "info_screen",
@@ -376,12 +352,11 @@ static WinCategory ClassifyWindow(const char* keyLow, const char* winLow, const 
             return WinCategory::MiscPopup;
         }
     }
-    // Token-aware "intro" / "startup" (matches "tno_intro", "intro_window", "kr_startup", NEVER "introduce"!)
+
     if (ContainsTokenAny(keyLow, winLow, "intro") || ContainsTokenAny(keyLow, winLow, "startup")) {
         return WinCategory::MiscPopup;
     }
 
-    // 5. Category 4: Independent country minigames / big mechanic windows
     return WinCategory::IndependentPanel;
 }
 
@@ -483,7 +458,6 @@ static bool SafeReadTemplateStrings(void* pScriptedWin,
     }
     if (!tmpl) return false;
 
-    // CScriptedWindowTemplate verified layout: +0x08 = m_Name (key), +0x30 = window_name, +0x50 = parent_window_name
     bool hasKey = SafeReadCStringBytes(tmpl + 0x08, keyBuf, keyCap, outKeyLen);
     SafeReadCStringBytes(tmpl + 0x30, winBuf, winCap, outWinLen);
     SafeReadCStringBytes(tmpl + 0x50, parBuf, parCap, outParLen);
@@ -558,7 +532,7 @@ static void SafeHideGuiWindow(void* pScriptedWin) {
 static bool SafeExecuteObserverToggle(int32_t newPlayerTag, int32_t newObsTag) {
     if (!g_Off.contractObserveSwitch) return false;
     __try {
-        alignas(16) uint8_t cmdBuf[0x100] = {}; // Generous 256-byte stack buffer for future CChangePlayerCommand growth
+        alignas(16) uint8_t cmdBuf[0x100] = {};
         g_FnChangePlayerCtor(cmdBuf, &newPlayerTag, &newObsTag);
         if (!g_FnChangePlayerIsValid(cmdBuf, 0)) return false;
         g_FnChangePlayerExec(cmdBuf);
@@ -630,8 +604,6 @@ static void ApplyPureWatchMode(bool enable) {
         *g_pbNoGui = (enable && !useMapOnlyRender) ? 1 : 0;
     }
 
-    // Unconditionally suppress vanilla event popups during Pure Watch (prevents invisible-modal softlock
-    // if user has AllowEventsInObserver=1 in INI!), restoring previous value on exit.
     if (g_pbShowEvents) {
         if (enable) {
             if (!g_HasSavedShowEventsBeforePureWatch) {
@@ -710,9 +682,6 @@ static void ApplyPureWatchMode(bool enable) {
         (int)g_Off.contractUnitBoost, GetEffectiveUnitCounterScalePct());
 }
 
-// ============================================================================
-// True Unit Counter (兵牌) Scaling & Map-Only Pure Watch Renderer
-// ============================================================================
 static uint8_t* SafeGetMapIconsContainerNode() {
     if (!g_ppMapIconManager || !g_Off.contractMapIconScale) return nullptr;
     __try {
@@ -804,7 +773,6 @@ static void __fastcall Hook_CGui_RenderRecursive(
     } depthGuard;
 
     if (!SafeIsInGameIdlerActive()) {
-        // Exited to Main Menu / Lobby while Pure Watch or custom unit scale was active -> safe cleanup!
         g_SnapInMatch.store(false, std::memory_order_relaxed);
         g_FrameIsObserver.store(false, std::memory_order_relaxed);
         g_FrameObsTag.store(0, std::memory_order_relaxed);
@@ -924,7 +892,7 @@ static void RefreshWarWatchStatsOnMainThread() {
     for (int i = 0; i < cnt; ++i) {
         const auto& r = s_RawBuf[i];
         auto& rec = g_CampaignCasLedger[r.tag];
-        // If active war casualties dropped sharply (war ended in peace conference!), archive peak into campaign ledger
+
         if (r.activeCas < rec.lastActive) {
             rec.archived += (rec.lastActive - r.activeCas);
         }
@@ -949,7 +917,6 @@ static void RefreshWarWatchStatsOnMainThread() {
         [](const NationCasualtyEntry& a, const NationCasualtyEntry& b) { return a.casualties > b.casualties; });
     if (entries.size() > 16) entries.resize(16);
 
-    // Disambiguate civil war duplicate country names in Top-16 (e.g. D01/D02)
     std::unordered_map<std::string, int> nameCounts;
     for (const auto& e : entries) ++nameCounts[e.name];
     for (auto& e : entries) {
@@ -1028,7 +995,7 @@ static void ProcessPendingMainThreadFlags() {
                 int32_t target = (oTag > 0) ? oTag : g_LastPlayerTagBeforeObs.load(std::memory_order_relaxed);
                 if (target > 0 && SafeExecuteObserverToggle(target, 0)) {
                     if (g_pbShowEvents) *g_pbShowEvents = 1;
-                    // Auto-reset human_ai so AI doesn't silently keep driving the player's nation after takeover!
+
                     if (g_pbHumanAI && *g_pbHumanAI != 0) *g_pbHumanAI = 0;
                     Log("Switched Observer -> Player (#%d), restored g_bShowEvents=1 & human_ai=0.", target);
                 }
@@ -1051,7 +1018,6 @@ static void __fastcall Hook_CScriptedWindowManager_Update(void* pMgr) {
     const bool isPaused    = actualMatch ? SafeIsGamePausedMainThread() : false;
     const int  gameSpeed   = actualMatch ? SafeReadGameSpeedMainThread() : 3;
 
-    // Pure Watch Auto-Unpause (timelapse keep-running, yields to user's manual Pause click!)
     if (actualMatch && g_PureWatchMode.load(std::memory_order_relaxed) &&
         g_Config.autoUnpausePureWatch.load(std::memory_order_relaxed) &&
         isPaused && !g_UserManualPausedInWatch && (nowMs - g_LastAutoUnpauseMs >= 200ULL)) {
@@ -1059,7 +1025,6 @@ static void __fastcall Hook_CScriptedWindowManager_Update(void* pMgr) {
         g_LastAutoUnpauseMs = nowMs;
     }
 
-    // Pause-safe decay of forced command tokens & manual-open grace windows (never expire while paused!)
     if (!isPaused) {
         DecayForcedObserverCmds(deltaMs);
         auto decayGrace = [&](std::atomic<uint64_t>& rem) {
@@ -1082,7 +1047,6 @@ static void __fastcall Hook_CScriptedWindowManager_Update(void* pMgr) {
         g_LastPlayerTagBeforeObs.store(playerTag, std::memory_order_relaxed);
     }
 
-    // Publish lock-free snapshot for DX11 overlay & WH_GETMESSAGE (zero cross-thread vfunc calls!)
     g_SnapInMatch.store(actualMatch, std::memory_order_relaxed);
     g_SnapIsObserver.store(actualMatch && isObserver, std::memory_order_relaxed);
     g_SnapCanSwitchToPlayer.store((obsTag > 0) || (g_LastPlayerTagBeforeObs.load(std::memory_order_relaxed) > 0), std::memory_order_relaxed);
@@ -1091,7 +1055,6 @@ static void __fastcall Hook_CScriptedWindowManager_Update(void* pMgr) {
     if (g_pbFow)     g_SnapFowEnabled.store(*g_pbFow != 0, std::memory_order_relaxed);
     if (g_pbHumanAI) g_SnapHumanAiEnabled.store(*g_pbHumanAI != 0, std::memory_order_relaxed);
 
-    // Hoist per-frame scalars for CScriptedWindow::Update & CIsAITrigger::Eval
     g_FrameIsObserver.store(isObserver, std::memory_order_relaxed);
     g_FrameObsTag.store(obsTag, std::memory_order_relaxed);
     const bool manualEnabled = g_Config.allowManualClickOpen.load(std::memory_order_relaxed);
@@ -1112,7 +1075,6 @@ static void __fastcall Hook_CScriptedWindowManager_Update(void* pMgr) {
     }
     g_WasInObserverLastFrame = isObserver;
 
-    // Auto-fix vanilla Play-as-Observed bug & optional AllowEventsInObserver (never re-enable in Pure Watch!)
     if (g_pbShowEvents && hasGs) {
         if (g_PureWatchMode.load(std::memory_order_relaxed)) {
             if (*g_pbShowEvents != 0) *g_pbShowEvents = 0;
@@ -1182,8 +1144,6 @@ static bool IsMiscOpenerClick(void* pWin, void* pBtnNameStr) {
 }
 
 static void __fastcall Hook_CScriptedWindow_OnButtonClick(void* pWin, void* pBtnNameStr) {
-    // Pause-safe 2.5s manual-open grace: regular mechanic click -> IndependentPanel only;
-    // topbar/opener button click (e.g. TNO '?' or TFR 'open_startup_gui') -> ALSO opens MiscPopup cleanly!
     g_PanelGraceUnpausedRemMs.store(2500ULL, std::memory_order_relaxed);
     if (IsMiscOpenerClick(pWin, pBtnNameStr)) {
         g_MiscOpenerGraceUnpausedRemMs.store(2500ULL, std::memory_order_relaxed);
@@ -1219,7 +1179,7 @@ static void __fastcall Hook_AudioEffectSlot(void* pEffect, void* pScope, void* p
         size_t len = 0;
         if (SafeReadCStringBytes(reinterpret_cast<const uint8_t*>(pEffect) + g_AudioStrOff[Idx], nameBuf, sizeof(nameBuf), &len) &&
             IsSuperEventAudioName(nameBuf, len)) {
-            return; // Muted blocked super-event music/sound blast!
+            return;
         }
     }
     auto orig = reinterpret_cast<AudioEffectExecFn>(g_AudioHooks[Idx].origFn);
@@ -1254,7 +1214,6 @@ static bool EvaluateShouldSuppress(WinCategory cat, int customRule, bool isObser
     bool smartActive = !g_Config.smartFilterOnlyInObserver.load(std::memory_order_relaxed) || isObserver;
     if (!smartActive) return false;
 
-    // User INI [SguiAllow] / [SguiBlock] overrides take top priority!
     if (customRule > 0) return false;
     if (customRule < 0) return true;
 
@@ -1277,7 +1236,6 @@ static void __fastcall Hook_CScriptedWindow_Update(void* pWin, bool forceUpdate)
     bool isObserver = g_FrameIsObserver.load(std::memory_order_relaxed);
     uint32_t curEpoch = g_UserOpenEpoch.load(std::memory_order_relaxed);
 
-    // O(1) Main-Thread pointer cache with secondary guiWinPtr generation guard (prevents mimalloc slab reuse leaks!)
     void* tmplPtr = SafeReadTemplatePtr(pWin);
     void* guiPtr  = SafeReadGuiWinPtr(pWin);
     if (g_WinPtrCache.size() > 2048) g_WinPtrCache.clear();
@@ -1371,7 +1329,7 @@ static bool __fastcall Hook_CSession_PostCommand(void* pSession, void* pCmd, boo
                 if (SafeReadGameStateTags(playerTag, obsTag) && playerTag <= 0) {
                     effectiveForce = true;
                     NoteForcedObserverCmd(pCmd);
-                    // Clicking vanilla Decisions / Focuses / Diplomacy actions also grants IndependentPanel manual-open grace!
+
                     g_PanelGraceUnpausedRemMs.store(2500ULL, std::memory_order_relaxed);
                 }
             }
@@ -1383,7 +1341,6 @@ static bool __fastcall Hook_CSession_PostCommand(void* pSession, void* pCmd, boo
     return orig(pSession, pCmd, effectiveForce);
 }
 
-// Helper: resolve global byte flag via console string XREF (clamped safely to .text!)
 static volatile uint8_t* ResolveFlagNearString(HMODULE hExe, const char* str, const char* pat,
                                                int dispOff, int insnLen, bool searchBefore, size_t maxDist = 0x60) {
     uint8_t* xref = HookEngine::FindStringLeaXref(hExe, str);
@@ -1397,14 +1354,13 @@ static volatile uint8_t* ResolveFlagNearString(HMODULE hExe, const char* str, co
     return nullptr;
 }
 
-// Extract MsvcString member offset from audio effect Execute(this) prologue (register-agnostic via sig_x64::DecodeInsn)
 static uint32_t ExtractAudioEffectStringOffset(uint8_t* fnPtr) {
     if (!fnPtr) return 0u;
     size_t pos = 0;
     while (pos < 0x38) {
         const auto ins = sig_x64::DecodeInsn(fnPtr + pos, 0x38 - pos);
         if (ins.len == 0) break;
-        // Look for LEA reg, [rcx + disp] where disp is in [0x20..0x180]
+
         if (!ins.has_rip_rel && ins.opcode_off < ins.len && fnPtr[pos + ins.opcode_off] == 0x8Du &&
             ins.base_reg == 1u && ins.disp_size > 0 && ins.disp32 >= 0x20 && ins.disp32 <= 0x180) {
             return static_cast<uint32_t>(ins.disp32);
@@ -1414,11 +1370,6 @@ static uint32_t ExtractAudioEffectStringOffset(uint8_t* fnPtr) {
     return 0u;
 }
 
-// ============================================================================
-// 0-RVA Anchor-Verified Disk Signature Cache (sig_engine::RvaDiskCache V4)
-// + Optional JSON Hotfix Overrides (sig_engine::OverrideTable)
-// + Normalized Function Body Contracts (sig_engine::BodyContract)
-// ============================================================================
 enum CacheRvaSlot : uint32_t {
     kRvaMgrVtbl = 0,
     kRvaWinUpdate,
@@ -1427,7 +1378,7 @@ enum CacheRvaSlot : uint32_t {
     kRvaGuiRenderRec,
     kRvaIsAiVtbl,
     kRvaInGameIdlerVtbl,
-    // Views
+
     kRvaVtFocusView,
     kRvaVtFocusInfo,
     kRvaVtDecView,
@@ -1436,7 +1387,7 @@ enum CacheRvaSlot : uint32_t {
     kRvaVtPolView,
     kRvaVtEventWin,
     kRvaVtScriptedDipPopup,
-    // Commands (17)
+
     kRvaVtCmdSgui,
     kRvaVtCmdFocus,
     kRvaVtCmdBypassFocus,
@@ -1454,17 +1405,17 @@ enum CacheRvaSlot : uint32_t {
     kRvaVtCmdRepAdv,
     kRvaVtCmdRemIdea,
     kRvaVtCmdRemAdv,
-    // Audio Effects (4)
+
     kRvaVtPlaySong,
     kRvaVtSoundEff,
     kRvaVtScopedPlaySong,
     kRvaVtScopedSoundEff,
-    // Map Icons (4)
+
     kRvaVtUnitsStack,
     kRvaVtUnitsStackGroup,
     kRvaVtLandCombat,
     kRvaVtNavalCombat,
-    // Globals (7)
+
     kRvaHumanAi,
     kRvaShowEvents,
     kRvaFow,
@@ -1472,13 +1423,13 @@ enum CacheRvaSlot : uint32_t {
     kRvaGameState,
     kRvaInGameIdler,
     kRvaMapIconManager,
-    // Functions (5)
+
     kRvaChangePlayerCtor,
     kRvaChangePlayerIsValid,
     kRvaChangePlayerExec,
     kRvaDipGetCasualties,
     kRvaSetGameSpeed,
-    // NDefines::NGraphics floats (9)
+
     kRvaUnitFloat0,
     kRvaCount = kRvaUnitFloat0 + kNumUnitFloatDefines
 };
@@ -1536,7 +1487,7 @@ static void TryAppendByteAnchor(const sig_engine::PeView& pe,
     if (!fnRva || !pe.IsTextRva(fnRva, 20u)) return;
     const uint8_t* ptr = pe.RvaToPtr(fnRva, 20u);
     if (!ptr) return;
-    // Skip functions already patched by another plugin (CET ENDBR64-aware!)
+
     const size_t cetOff = sig_x64::ResolveCetSafePatchOffset(ptr, 20u);
     if (ptr[cetOff] == 0xE9u || ptr[cetOff] == 0xFFu || ptr[cetOff] == 0xEBu) return;
     sig_engine::CacheAnchorCheck a{};
@@ -1550,7 +1501,7 @@ static float* ResolveGraphicsFloatDefine(HMODULE hExe, const char* defineName) {
     uint8_t* xref = HookEngine::FindStringLeaXref(hExe, defineName);
     if (!xref) return nullptr;
     auto text = HookEngine::GetTextSection(hExe);
-    // Scan backwards up to 24 bytes for RIP-relative LEA into .data/.rdata (resilient to minor scheduling shifts!)
+
     uint8_t* scanBeg = (xref > text.base + 24) ? (xref - 24) : text.base;
     for (uint8_t* p = xref - 7; p >= scanBeg; --p) {
         if ((p[0] == 0x4C || p[0] == 0x48) && p[1] == 0x8D && ((p[2] & 0xC7) == 0x05)) {
@@ -1620,7 +1571,6 @@ bool InitHoi4Hooks() {
     sig_engine::PeFingerprint peFp{};
     const bool hasFp = sig_engine::ComputePeFingerprint(pe, peFp, false, nullptr);
 
-    // Optional emergency hotfix override JSON (hoi4_observe_overrides.json)
     sig_engine::OverrideTable ovTable{};
     std::wstring ovPath;
     const bool hasOverrides = sig_engine::LoadOverrideTableFromSearchDirs(
@@ -1645,7 +1595,7 @@ bool InitHoi4Hooks() {
     sig_engine::DiskCacheConfig cacheCfg{};
     cacheCfg.cache_dir      = g_PluginDir.c_str();
     cacheCfg.file_prefix    = L"hoi4_observe_sigs";
-    cacheCfg.magic          = 0x3950424Fu; // 'OBP9'
+    cacheCfg.magic          = 0x3950424Fu;
     cacheCfg.format_version = sig_engine::RvaDiskCache::kFormatVersionV4;
     const uint64_t tableHash = GetSigTableHash() ^ ovTable.override_hash;
 
@@ -1822,7 +1772,6 @@ bool InitHoi4Hooks() {
             }
         }
 
-        // Views & Commands RTTI (O(1) hash lookups in RttiIndex!)
         rvas[kRvaVtFocusView]        = toRva(HookEngine::FindVTableByRtti(hExe, "CNationalFocusView", 0));
         rvas[kRvaVtFocusInfo]        = toRva(HookEngine::FindVTableByRtti(hExe, "CNationalFocusInfoWindow", 0x18));
         rvas[kRvaVtDecView]          = toRva(HookEngine::FindVTableByRtti(hExe, "CCountryDecisionView", 0));
@@ -1850,7 +1799,6 @@ bool InitHoi4Hooks() {
         rvas[kRvaVtCmdRemIdea]     = toRva(HookEngine::FindVTableByRtti(hExe, "CRemoveIdeaCommand", 0));
         rvas[kRvaVtCmdRemAdv]      = toRva(HookEngine::FindVTableByRtti(hExe, "CRemoveAdvisorCommand", 0));
 
-        // Audio Effects (Super Event Mute)
         void** vtSong   = HookEngine::FindVTableByRtti(hExe, "CPlaySongEffect", 0);
         void** vtSnd    = HookEngine::FindVTableByRtti(hExe, "CSoundEffect", 0);
         void** vtScSong = HookEngine::FindVTableByRtti(hExe, "CScopedPlaySongEffect", 0);
@@ -1864,7 +1812,6 @@ bool InitHoi4Hooks() {
         if (vtScSong) offs[kOffAudioScopedSongStr]  = offs[kOffAudioSongStr];
         if (vtScSnd)  offs[kOffAudioScopedSoundStr] = offs[kOffAudioSoundStr];
 
-        // Map Icons & Unit Counter Scaling
         rvas[kRvaVtUnitsStack]      = toRva(HookEngine::FindVTableByRtti(hExe, "CUnitsStackMapIcon", 0));
         rvas[kRvaVtUnitsStackGroup] = toRva(HookEngine::FindVTableByRtti(hExe, "CUnitsStackMapIconGroup", 0));
         rvas[kRvaVtLandCombat]      = toRva(HookEngine::FindVTableByRtti(hExe, "CLandCombatMapIcon", 0));
@@ -1959,7 +1906,6 @@ bool InitHoi4Hooks() {
         HookEngine::ReleaseColdScanIndices();
     }
 
-    // Apply optional JSON hotfix overrides (zero-recompile patch resilience!)
     if (!ovTable.Empty()) {
         auto ovSym = [&](const char* name, CacheRvaSlot slot) {
             uint32_t v = 0; if (ovTable.LookupSym(name, v)) rvas[slot] = v;
@@ -1980,7 +1926,6 @@ bool InitHoi4Hooks() {
         ovOff("offNodeScale", kOffNodeScale);
     }
 
-    // Unpack RVAs & offsets into runtime globals
     void** mgrVtbl     = reinterpret_cast<void**>(fromRva(rvas[kRvaMgrVtbl]));
     uint8_t* pWinUpdate    = fromRva(rvas[kRvaWinUpdate]);
     uint8_t* pWinClick     = fromRva(rvas[kRvaWinClick]);
@@ -2040,7 +1985,6 @@ bool InitHoi4Hooks() {
 
     EvaluateContracts();
 
-    // Verify normalized BodyContracts (struct-displacement hashes) and auto-sleep any drifted subsystem!
     {
         uint32_t rvaMgrUpdate = (mgrVtbl && mgrVtbl[7]) ? toRva(mgrVtbl[7]) : 0u;
         uint32_t rvaIsAiEval  = (isAiVtbl && isAiVtbl[22]) ? toRva(isAiVtbl[22]) : 0u;
@@ -2094,13 +2038,11 @@ bool InitHoi4Hooks() {
         }
     }
 
-    // Apply optional override-table force-disable subsystem switches
     if (ovTable.IsSubsystemForceDisabled("map_icon_scale")) g_Off.contractMapIconScale = false;
     if (ovTable.IsSubsystemForceDisabled("audio_mute"))     g_Off.contractAudioMute = false;
     if (ovTable.IsSubsystemForceDisabled("war_stats"))      g_Off.contractWarStats = false;
     if (ovTable.IsSubsystemForceDisabled("observe_switch")) g_Off.contractObserveSwitch = false;
 
-    // Only persist V4 cache when core contracts succeeded (prevents partial-scan cache poisoning!)
     if (!loadedFromCache && hasFp && g_Off.contractGameState && g_Off.contractWinStruct && g_Off.contractPostCmd) {
         std::vector<sig_engine::CacheAnchorCheck> anchors;
         TryAppendByteAnchor(pe, rvas[kRvaWinUpdate], anchors);
@@ -2198,7 +2140,6 @@ bool InitHoi4Hooks() {
             }
         }
 
-        // Super Event Audio Mute vtable hooks
         if (g_Off.contractAudioMute) {
             const CacheRvaSlot audioRvas[kNumAudioHooks] = {
                 kRvaVtPlaySong, kRvaVtSoundEff, kRvaVtScopedPlaySong, kRvaVtScopedSoundEff
@@ -2349,4 +2290,4 @@ void RequestForceRefreshAllWindows() {
     g_PendingForceRefresh.store(true, std::memory_order_relaxed);
 }
 
-} // namespace ObsPlus
+}

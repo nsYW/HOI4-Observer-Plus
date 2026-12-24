@@ -2,7 +2,6 @@
 #include <cstdint>
 
 namespace ObsPlus {
-
 constexpr int kEldritchBtnSize = 40;
 static const uint32_t kEldritchBtnPixels[40 * 40] = {
     0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
@@ -207,4 +206,4 @@ static const uint32_t kEldritchBtnPixels[40 * 40] = {
     0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
 };
 
-} // namespace ObsPlus
+}

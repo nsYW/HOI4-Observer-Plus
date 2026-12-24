@@ -1,11 +1,6 @@
 #pragma once
 #include <cstdint>
 
-// Auto-generated Normalized Body & Struct-Displacement Contracts for HOI4 Observer+.
-// Source PE: ts=0x6B201DE4 img=0x38B5000
-// Refresh after any HOI4 Observer+ game update via:
-//   verify_sigs.exe --dump-contracts src\body_contracts.h
-// Format: X(name, binding, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)
 #define OBSPLUS_BODY_CONTRACT_SLOTS(X) \
     X("CScriptedWindow::Update", 1, 0xE35C003AC15CA5C9ULL, 0x0000000000000000ULL, 0xB975CC11E868CC9CULL, 0x0000000000000000ULL) \
     X("CSession::PostCommand", 2, 0x101545C12347D6B9ULL, 0x0000000000000000ULL, 0xF0F57B01529921C1ULL, 0x0000000000000000ULL) \
