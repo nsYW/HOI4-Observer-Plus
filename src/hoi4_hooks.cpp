@@ -1,9 +1,13 @@
 #include "hoi4_hooks.h"
 #include "hook_engine.h"
 #include "config.h"
+#include "body_contracts.h"
 #include "hook_util.h"
+#include "compat_shield.h"
 #include "msvc_layout.h"
 #include "raw_aob_cache.h"
+#include "body_contract.h"
+#include "x64_len_dec.h"
 #include <unordered_map>
 #include <mutex>
 #include <atomic>
@@ -20,6 +24,7 @@ using ScriptedWinClickFn       = void(__fastcall*)(void* pWin, void* pBtnNameStr
 using SessionPostCommandFn     = bool(__fastcall*)(void* pSession, void* pCmd, bool bForce);
 using IsAiTriggerEvalFn        = bool(__fastcall*)(void* pTrigger, void* pScope);
 using GenericVFuncFn           = uint64_t(__fastcall*)(void* pThis, uint64_t a2, uint64_t a3, uint64_t a4);
+using AudioEffectExecFn        = void(__fastcall*)(void* pEffect, void* pScope, void* pArg3);
 using ChangePlayerCtorFn       = void*(__fastcall*)(void* pCmd, const int32_t* pNewTag, const int32_t* pObsTag);
 using ChangePlayerIsValidFn    = bool(__fastcall*)(void* pCmd, uint64_t arg2);
 using ChangePlayerExecFn       = void(__fastcall*)(void* pCmd);
@@ -29,22 +34,24 @@ using GuiRenderRecursiveFn     = void(__fastcall*)(void* pGui, void* pPos, void*
                                                    void* pBatch, void* pHit1, void* pHit2, float scale);
 
 static HookEngine::VTableHook g_VtMgrUpdate;
-static HookEngine::Detour g_DetourWinUpdate;
-static HookEngine::Detour g_DetourWinClick;
-static HookEngine::Detour g_DetourPostCmd;
-static HookEngine::Detour g_DetourGuiRenderRec;
+static HookEngine::Detour     g_DetourWinUpdate;
+static HookEngine::Detour     g_DetourWinClick;
+static HookEngine::Detour     g_DetourPostCmd;
+static HookEngine::Detour     g_DetourGuiRenderRec;
 
 static HookEngine::VTableHook g_VtIsAiEval;
-static HookEngine::VTableHook g_VtFocusViewUpd2;
-static HookEngine::VTableHook g_VtFocusViewUpd4;
-static HookEngine::VTableHook g_VtFocusInfoUpd;
-static HookEngine::VTableHook g_VtDecViewUpd2;
-static HookEngine::VTableHook g_VtDecViewUpd4;
 
-static HookEngine::VTableHook g_VtCmdSguiValid, g_VtCmdSguiExec;
-static HookEngine::VTableHook g_VtCmdFocusValid, g_VtCmdFocusExec;
-static HookEngine::VTableHook g_VtCmdDecValid, g_VtCmdDecExec;
-static HookEngine::VTableHook g_VtCmdTDecValid, g_VtCmdTDecExec;
+// Expanded View & Command spoof hook slots (all optional / auto-sleeping)
+static constexpr size_t kMaxViewSpoofHooks = 16;
+static constexpr size_t kMaxCmdSpoofHooks  = 34; // 17 command classes x 2 (IsValid + Execute)
+static HookEngine::VTableHook g_ViewSpoofHooks[kMaxViewSpoofHooks];
+static HookEngine::VTableHook g_CmdSpoofHooks[kMaxCmdSpoofHooks];
+static bool                   g_CmdHookIsExec[kMaxCmdSpoofHooks] = {};
+
+// Super Event Audio Mute hooks (CPlaySongEffect, CSoundEffect, CScopedPlaySongEffect, CScopedSoundEffect)
+static constexpr size_t kNumAudioHooks = 4;
+static HookEngine::VTableHook g_AudioHooks[kNumAudioHooks];
+static uint32_t               g_AudioStrOff[kNumAudioHooks] = {};
 
 // Dynamically resolved globals
 static volatile uint8_t*  g_pbHumanAI           = nullptr;
@@ -76,17 +83,39 @@ static float  g_OrigUnitFloats[kNumUnitFloatDefines] = {};
 static bool   g_SavedOrigUnitFloats = false;
 static bool   g_SavedFowBeforePureWatch = true;
 static bool   g_HasSavedFowBeforePureWatch = false;
-static int32_t g_PureWatchAutoObservedTag = 0; // non-zero if Pure Watch auto-switched Player -> Observer
+static uint8_t g_SavedShowEventsBeforePureWatch = 1;
+static bool   g_HasSavedShowEventsBeforePureWatch = false;
+static int32_t g_PureWatchAutoObservedTag = 0;
 static std::atomic<bool>    g_PureWatchMode{ false };
 static std::atomic<int>     g_PendingSetSpeed{ 0 }; // 1..5 (0 = none)
-static bool                 g_UnitScaleWasActive = false;
+static std::atomic<int32_t> g_PendingObserveTag{ 0 };
+static std::atomic<bool>    g_UnitScaleWasActive{ false };
 static std::atomic<int32_t> g_LastPlayerTagBeforeObs{ 0 };
+static bool                 g_UserManualPausedInWatch = false;
+static uint64_t             g_LastAutoUnpauseMs = 0;
 
-static std::mutex g_WarWatchMutex;
+// Lock-free main-thread state snapshot (zero cross-thread virtual calls!)
+static std::atomic<bool>    g_SnapInMatch{ false };
+static std::atomic<bool>    g_SnapIsObserver{ false };
+static std::atomic<bool>    g_SnapCanSwitchToPlayer{ false };
+static std::atomic<bool>    g_SnapIsPaused{ false };
+static std::atomic<int>     g_SnapGameSpeed{ 3 };
+static std::atomic<bool>    g_SnapFowEnabled{ true };
+static std::atomic<bool>    g_SnapHumanAiEnabled{ false };
+
+// Campaign cumulative casualties ledger (survives peace conferences!)
+struct CampaignCasRecord {
+    int64_t lastActive = 0;
+    int64_t archived   = 0;
+    std::string lastName;
+};
+static std::unordered_map<int32_t, CampaignCasRecord> g_CampaignCasLedger;
+static std::mutex       g_WarWatchMutex;
 static WarWatchSnapshot g_WarWatchSnap;
-static uint64_t g_LastWarScanMs = 0;
+static uint32_t         g_WarWatchGen = 0;
+static uint64_t         g_LastWarScanMs = 0;
 
-// 0-RVA Dynamically resolved struct offsets (ZERO hardcoded fallbacks; each subsystem auto-sleeps if contract fails)
+// 0-RVA Dynamically resolved struct offsets
 struct DynamicOffsets {
     uint32_t gsPlayerTag          = 0;
     uint32_t gsObservedTag        = 0;
@@ -104,19 +133,16 @@ struct DynamicOffsets {
     uint32_t gsCountriesArr       = 0;
     uint32_t gsCurrentDate        = 0;
 
-    // MapIcon & CGuiNode scaling + map-only Pure Watch Mode offsets (0-RVA)
     uint32_t offMapIconsContainer = 0;
     uint32_t offMapIconBuckets    = 0;
     uint32_t mapIconBucketCount   = 0;
     uint32_t offGuiMainRoot       = 0;
     uint32_t offNodeScale         = 0;
 
-    // Pause & 1-5 Speed controls (0-RVA via CPauseGame & CSetGameSpeedCommand)
     uint32_t offIdlerIsPausedVf   = 0;
     uint32_t offIdlerSetPausedVf  = 0;
     uint32_t offGsSpeed           = 0;
 
-    // Explicit per-subsystem contract flags (auto-sleep protection on future game patches)
     bool contractGameState     = false;
     bool contractWinStruct     = false;
     bool contractWinParent     = false;
@@ -128,6 +154,7 @@ struct DynamicOffsets {
     bool contractUnitBoost     = false;
     bool contractMapIconScale  = false;
     bool contractTimeControl   = false;
+    bool contractAudioMute     = false;
 };
 static DynamicOffsets g_Off;
 
@@ -143,29 +170,106 @@ struct ScopedSpoofHuman {
     }
 };
 
-static std::atomic<uint64_t> g_LastForcedObserverCmdMs{ 0 };
+// ============================================================================
+// Per-Command-Class Pause-Safe Forced Command Tracker
+// Solves ALL 3 edge cases simultaneously:
+//   1. Survives CSession::PostCommand serialization/deserialization (matches exact vtbl!)
+//   2. Survives arbitrary pause durations (decay timer ONLY runs while unpaused!)
+//   3. Zero cross-class AI hijack & immediate consumption on Execute!
+// ============================================================================
+struct ForcedCmdSlot {
+    void**   vtbl            = nullptr;
+    void*    lastDirectPtr   = nullptr;
+    int      pendingExec     = 0;
+    uint64_t unpausedAccumMs = 0;
+};
+static constexpr size_t kMaxForcedCmdSlots = 20;
+static ForcedCmdSlot g_ForcedCmdSlots[kMaxForcedCmdSlots] = {};
+static SRWLOCK       g_ForcedCmdLock = SRWLOCK_INIT;
 
-static void NoteForcedObserverCmd() {
-    g_LastForcedObserverCmdMs.store(GetTickCount64(), std::memory_order_relaxed);
+static void NoteForcedObserverCmd(void* pCmd) {
+    if (!pCmd) return;
+    void** vtbl = nullptr;
+    __try {
+        vtbl = *reinterpret_cast<void***>(pCmd);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    if (!vtbl) return;
+
+    AcquireSRWLockExclusive(&g_ForcedCmdLock);
+    ForcedCmdSlot* freeSlot = nullptr;
+    for (auto& s : g_ForcedCmdSlots) {
+        if (s.vtbl == vtbl) {
+            s.lastDirectPtr = pCmd;
+            if (s.pendingExec < 4) ++s.pendingExec;
+            s.unpausedAccumMs = 0;
+            ReleaseSRWLockExclusive(&g_ForcedCmdLock);
+            return;
+        }
+        if (!freeSlot && s.vtbl == nullptr) freeSlot = &s;
+    }
+    if (freeSlot) {
+        freeSlot->vtbl            = vtbl;
+        freeSlot->lastDirectPtr   = pCmd;
+        freeSlot->pendingExec     = 1;
+        freeSlot->unpausedAccumMs = 0;
+    }
+    ReleaseSRWLockExclusive(&g_ForcedCmdLock);
 }
 
-static bool IsWithinForcedObserverCmdWindow() {
-    uint64_t t = g_LastForcedObserverCmdMs.load(std::memory_order_relaxed);
-    if (t == 0) return false;
-    if (GetTickCount64() - t <= 600ULL) return true;
-    g_LastForcedObserverCmdMs.compare_exchange_strong(t, 0, std::memory_order_relaxed);
-    return false;
+static void DecayForcedObserverCmds(uint64_t unpausedDeltaMs) {
+    if (unpausedDeltaMs == 0) return;
+    AcquireSRWLockExclusive(&g_ForcedCmdLock);
+    for (auto& s : g_ForcedCmdSlots) {
+        if (!s.vtbl) continue;
+        s.unpausedAccumMs += unpausedDeltaMs;
+        if (s.unpausedAccumMs > 2500ULL || s.pendingExec <= 0) {
+            s = {};
+        }
+    }
+    ReleaseSRWLockExclusive(&g_ForcedCmdLock);
 }
 
-// Per-frame hoisted main-thread scalars & O(1) window pointer cache (zero per-frame allocs/locks!)
+static bool MatchForcedObserverCmd(void* pCmd, bool consumeOnExec) {
+    if (!pCmd) return false;
+    void** vtbl = nullptr;
+    __try {
+        vtbl = *reinterpret_cast<void***>(pCmd);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!vtbl) return false;
+
+    bool matched = false;
+    AcquireSRWLockExclusive(&g_ForcedCmdLock);
+    for (auto& s : g_ForcedCmdSlots) {
+        if (s.vtbl == vtbl && (s.pendingExec > 0 || s.lastDirectPtr == pCmd)) {
+            matched = true;
+            if (consumeOnExec) {
+                if (s.pendingExec > 0) --s.pendingExec;
+                if (s.lastDirectPtr == pCmd) s.lastDirectPtr = nullptr;
+                if (s.pendingExec <= 0) s = {};
+            }
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_ForcedCmdLock);
+    return matched;
+}
+
+// Per-frame hoisted main-thread scalars & O(1) window pointer cache
 static std::atomic<bool>     g_FrameIsObserver{ false };
 static std::atomic<int32_t>  g_FrameObsTag{ 0 };
-static bool                  g_FrameWithinGrace = false;
+static bool                  g_FrameWithinPanelGrace = false;
+static bool                  g_FrameWithinMiscOpenerGrace = false;
 static std::atomic<uint32_t> g_UserOpenEpoch{ 1 };
 
 struct CachedWinMeta {
     void*       tmplPtr       = nullptr;
+    void*       guiWinPtr     = nullptr; // Secondary generation guard against mimalloc slab reuse!
     WinCategory category      = WinCategory::IndependentPanel;
+    int         customRule    = 0;       // +1 allow, -1 block, 0 auto
     bool        hasName       = false;
     bool        isVisible     = false;
     bool        suppressed    = false;
@@ -177,55 +281,122 @@ static std::unordered_map<void*, CachedWinMeta> g_WinPtrCache;
 // Pending main-thread flag toggles (bitmask)
 static std::atomic<uint32_t> g_PendingFlagMask{ 0 };
 static std::atomic<bool>     g_PendingForceRefresh{ false };
-static std::atomic<uint64_t> g_LastUserSguiClickMs{ 0 };
+static std::atomic<uint64_t> g_PanelGraceUnpausedRemMs{ 0 };
+static std::atomic<uint64_t> g_MiscOpenerGraceUnpausedRemMs{ 0 };
 static int32_t               g_LastObservedTagForManual = 0;
 static bool                  g_WasInObserverLastFrame = false;
+static uint64_t              g_PrevTickMs = 0;
 
 static void ClearUserOpenedWindows() {
     g_UserOpenEpoch.fetch_add(1, std::memory_order_relaxed);
 }
 
-static WinCategory ClassifyWindow(const char* name, size_t len, bool hasParent) {
-    char low[260];
-    size_t n = (len < sizeof(low) - 1) ? len : (sizeof(low) - 1);
+static void CopyToLower(const char* src, size_t len, char* dst, size_t dstCap) {
+    if (!dst || dstCap == 0) return;
+    if (!src || len == 0) { dst[0] = '\0'; return; }
+    size_t n = (len < dstCap - 1) ? len : (dstCap - 1);
     for (size_t i = 0; i < n; ++i) {
-        char c = name[i];
-        low[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+        char c = src[i];
+        dst[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
     }
-    low[n] = '\0';
+    dst[n] = '\0';
+}
 
-    // Embedded toolbar / opener buttons (e.g. TNO_Country_Info_Screen_Topbar_Opener) are always HUD!
-    if (hasParent && (std::strstr(low, "opener")  != nullptr ||
-                      std::strstr(low, "topbar")  != nullptr ||
-                      std::strstr(low, "top_bar") != nullptr ||
-                      std::strstr(low, "_button") != nullptr ||
-                      std::strstr(low, "_btn")    != nullptr)) {
-        return WinCategory::EmbeddedHud;
+static bool ContainsAny(const char* a, const char* b, const char* kw) {
+    return (a && a[0] && std::strstr(a, kw) != nullptr) ||
+           (b && b[0] && std::strstr(b, kw) != nullptr);
+}
+
+static bool IsWordSep(char c) {
+    return c == '\0' || c == '_' || c == '-' || c == ' ' || c == '.';
+}
+
+// Token-aware substring check: avoids false positives like "intro" matching "introduce" (BICE)!
+static bool ContainsToken(const char* s, const char* tok) {
+    if (!s || !s[0] || !tok || !tok[0]) return false;
+    const size_t tlen = std::strlen(tok);
+    const char* p = s;
+    while ((p = std::strstr(p, tok)) != nullptr) {
+        bool leftOk  = (p == s) || IsWordSep(p[-1]);
+        bool rightOk = IsWordSep(p[tlen]);
+        if (leftOk && rightOk) return true;
+        p += 1;
     }
+    return false;
+}
 
-    // Category 3: Super Events (check before generic hasParent so mod popups attached to root still filter)
-    if (std::strstr(low, "super_event") != nullptr ||
-        std::strstr(low, "superevent")  != nullptr ||
-        std::strstr(low, "spevnt")      != nullptr) {
-        return WinCategory::SuperEvent;
-    }
+static bool ContainsTokenAny(const char* a, const char* b, const char* tok) {
+    return ContainsToken(a, tok) || ContainsToken(b, tok);
+}
 
-    // Category 2: Misc blocking popups (welcome/intro/peace/closing/nuke/tips)
-    static const char* kMiscKeys[] = {
-        "welcome", "intro", "startup", "start_menu", "splash",
-        "closing_screen", "peace_popup", "nuke_popup", "info_screen",
-        "tutorial", "tips_and_tricks", "popup_window", "_popup"
+static WinCategory ClassifyWindow(const char* keyLow, const char* winLow, const char* parentLow, bool hasParent) {
+    // 1. Embedded HUD / Topbar / Openers / MapIcons (works even when hasParent == false for MD/EAWR/TFR root topbar HUDs!)
+    static const char* kHudKeys[] = {
+        "topbar", "top_bar", "opener", "open_the_", "open_startup",
+        "_button", "_btn", "_mapicon", "mapicons"
     };
-    for (const char* kw : kMiscKeys) {
-        if (std::strstr(low, kw) != nullptr) {
-            return WinCategory::MiscPopup;
+    for (const char* kw : kHudKeys) {
+        if (ContainsAny(keyLow, winLow, kw)) {
+            return WinCategory::EmbeddedHud;
         }
     }
 
-    if (hasParent) return WinCategory::EmbeddedHud;
+    // 2. Category 3: Super Events (checked across BOTH key and window_name! Covers TNO, MD, KR, TFR, EAWR, RF)
+    static const char* kSuperKeys[] = {
+        "super_event", "superevent", "spevnt", "sp_event",
+        "death_certificate_letter", "mission_passed", "rousseau_victory", "nine_angels_coup"
+    };
+    for (const char* kw : kSuperKeys) {
+        if (ContainsAny(keyLow, winLow, kw)) {
+            return WinCategory::SuperEvent;
+        }
+    }
 
-    // Category 4: Independent country minigames / big mechanic windows
+    // 3. Embedded sub-widgets attached to a vanilla/mod parent window (e.g. TNO_custom_volunteers_cap_popup -> send_volunteers)
+    //    Unless the parent itself is a startup/welcome/intro menu!
+    if (hasParent) {
+        bool parentIsStartup = parentLow && parentLow[0] &&
+            (std::strstr(parentLow, "startup") != nullptr ||
+             std::strstr(parentLow, "welcome") != nullptr ||
+             ContainsToken(parentLow, "intro"));
+        if (!parentIsStartup) {
+            return WinCategory::EmbeddedHud;
+        }
+    }
+
+    // 4. Category 2: Misc blocking popups (welcome/intro/peace/closing/nuke/tips/alerts)
+    static const char* kMiscKeys[] = {
+        "welcome", "startup_menu", "startup_screen", "start_menu", "splash",
+        "closing_screen", "peace_popup", "nuke_popup", "info_screen",
+        "tutorial", "tips_and_tricks", "popup_window", "_popup",
+        "kaiserreich_alerts", "capitulation_window", "state_lore"
+    };
+    for (const char* kw : kMiscKeys) {
+        if (ContainsAny(keyLow, winLow, kw) || (parentLow && parentLow[0] && std::strstr(parentLow, kw) != nullptr)) {
+            return WinCategory::MiscPopup;
+        }
+    }
+    // Token-aware "intro" / "startup" (matches "tno_intro", "intro_window", "kr_startup", NEVER "introduce"!)
+    if (ContainsTokenAny(keyLow, winLow, "intro") || ContainsTokenAny(keyLow, winLow, "startup")) {
+        return WinCategory::MiscPopup;
+    }
+
+    // 5. Category 4: Independent country minigames / big mechanic windows
     return WinCategory::IndependentPanel;
+}
+
+static bool IsSuperEventAudioName(const char* raw, size_t len) {
+    if (!raw || len == 0) return false;
+    char low[260];
+    CopyToLower(raw, len, low, sizeof(low));
+    static const char* kAudioKeys[] = {
+        "super_event", "superevent", "spevnt", "sp_event",
+        "tno_se_", "tfr_se_", "super_", "_se_"
+    };
+    for (const char* kw : kAudioKeys) {
+        if (std::strstr(low, kw) != nullptr) return true;
+    }
+    return (len >= 3 && std::strncmp(low, "se_", 3) == 0);
 }
 
 static bool SafeIsInGameIdlerActive() {
@@ -241,11 +412,7 @@ static bool SafeIsInGameIdlerActive() {
 }
 
 bool IsInActualMatch() {
-    if (g_ppInGameIdler && g_InGameIdlerVtbl) {
-        return SafeIsInGameIdlerActive();
-    }
-    uint64_t last = g_LastInGameTickMs.load(std::memory_order_relaxed);
-    return last != 0 && (GetTickCount64() - last) < 1500;
+    return g_SnapInMatch.load(std::memory_order_relaxed);
 }
 
 static bool SafeReadGameStateTags(int32_t& outPlayerTag, int32_t& outObservedTag) {
@@ -276,14 +443,13 @@ static void SafeRefreshFowMap() {
     }
 }
 
-static bool SafeCopyTemplateNameBytes(void* pScriptedWin, char* outBuf, size_t bufCap, size_t* outLen) {
+static bool SafeReadCStringBytes(const uint8_t* strObj, char* outBuf, size_t bufCap, size_t* outLen) {
     *outLen = 0;
+    if (!outBuf || bufCap == 0) return false;
+    outBuf[0] = '\0';
     __try {
-        auto* win = reinterpret_cast<uint8_t*>(pScriptedWin);
-        if (!win) return false;
-        auto* tmpl = *reinterpret_cast<uint8_t**>(win + g_Off.winTemplatePtr);
-        if (!tmpl) return false;
-        const auto* s = reinterpret_cast<const eng::abi::MsvcString*>(tmpl + 0x08);
+        if (!strObj) return false;
+        const auto* s = reinterpret_cast<const eng::abi::MsvcString*>(strObj);
         if (s->size == 0 || s->size >= bufCap || s->cap < s->size || s->cap > 4096) return false;
         const char* ptr = s->c_str();
         if (!ptr) return false;
@@ -296,10 +462,47 @@ static bool SafeCopyTemplateNameBytes(void* pScriptedWin, char* outBuf, size_t b
     }
 }
 
+static bool SafeReadTemplateStrings(void* pScriptedWin,
+                                    char* keyBuf, size_t keyCap, size_t* outKeyLen,
+                                    char* winBuf, size_t winCap, size_t* outWinLen,
+                                    char* parBuf, size_t parCap, size_t* outParLen) {
+    *outKeyLen = 0;
+    *outWinLen = 0;
+    *outParLen = 0;
+    if (keyCap) keyBuf[0] = '\0';
+    if (winCap) winBuf[0] = '\0';
+    if (parCap) parBuf[0] = '\0';
+
+    uint8_t* tmpl = nullptr;
+    __try {
+        auto* win = reinterpret_cast<uint8_t*>(pScriptedWin);
+        if (!win) return false;
+        tmpl = *reinterpret_cast<uint8_t**>(win + g_Off.winTemplatePtr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!tmpl) return false;
+
+    // CScriptedWindowTemplate verified layout: +0x08 = m_Name (key), +0x30 = window_name, +0x50 = parent_window_name
+    bool hasKey = SafeReadCStringBytes(tmpl + 0x08, keyBuf, keyCap, outKeyLen);
+    SafeReadCStringBytes(tmpl + 0x30, winBuf, winCap, outWinLen);
+    SafeReadCStringBytes(tmpl + 0x50, parBuf, parCap, outParLen);
+    return hasKey || (*outWinLen > 0);
+}
+
 static void* SafeReadTemplatePtr(void* pScriptedWin) {
     __try {
         if (!pScriptedWin) return nullptr;
         return *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(pScriptedWin) + g_Off.winTemplatePtr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+static void* SafeReadGuiWinPtr(void* pScriptedWin) {
+    __try {
+        if (!pScriptedWin) return nullptr;
+        return *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(pScriptedWin) + g_Off.winGuiPtr);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }
@@ -352,27 +555,10 @@ static void SafeHideGuiWindow(void* pScriptedWin) {
     }
 }
 
-static bool SafeReadCStringBytes(const uint8_t* strObj, char* outBuf, size_t bufCap, size_t* outLen) {
-    *outLen = 0;
-    __try {
-        if (!strObj) return false;
-        const auto* s = reinterpret_cast<const eng::abi::MsvcString*>(strObj);
-        if (s->size == 0 || s->size >= bufCap || s->cap < s->size || s->cap > 4096) return false;
-        const char* ptr = s->c_str();
-        if (!ptr) return false;
-        std::memcpy(outBuf, ptr, s->size);
-        outBuf[s->size] = '\0';
-        *outLen = s->size;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 static bool SafeExecuteObserverToggle(int32_t newPlayerTag, int32_t newObsTag) {
     if (!g_Off.contractObserveSwitch) return false;
     __try {
-        alignas(16) uint8_t cmdBuf[0x80] = {};
+        alignas(16) uint8_t cmdBuf[0x100] = {}; // Generous 256-byte stack buffer for future CChangePlayerCommand growth
         g_FnChangePlayerCtor(cmdBuf, &newPlayerTag, &newObsTag);
         if (!g_FnChangePlayerIsValid(cmdBuf, 0)) return false;
         g_FnChangePlayerExec(cmdBuf);
@@ -382,7 +568,7 @@ static bool SafeExecuteObserverToggle(int32_t newPlayerTag, int32_t newObsTag) {
     }
 }
 
-static bool SafeIsGamePaused() {
+static bool SafeIsGamePausedMainThread() {
     if (!g_ppInGameIdler || !g_Off.contractTimeControl) return false;
     __try {
         void* idler = *g_ppInGameIdler;
@@ -396,14 +582,13 @@ static bool SafeIsGamePaused() {
     }
 }
 
-static void SafeSetGamePaused(bool pause) {
+static void SafeSetGamePausedMainThread(bool pause) {
     if (!g_ppInGameIdler || !g_Off.contractTimeControl) return;
     __try {
         void* idler = *g_ppInGameIdler;
         if (!idler) return;
         void** vtbl = *reinterpret_cast<void***>(idler);
         if (!vtbl || (g_InGameIdlerVtbl && vtbl != g_InGameIdlerVtbl)) return;
-        // Empty MSVC std::string (SSO buf=0, size=0, cap=15) via engine_core::eng::abi::MsvcString
         eng::abi::MsvcString emptyStr{};
         emptyStr.cap = 15;
         using SetPausedFn = void(__fastcall*)(void*, bool, const void*);
@@ -412,7 +597,7 @@ static void SafeSetGamePaused(bool pause) {
     }
 }
 
-static int SafeReadGameSpeed() {
+static int SafeReadGameSpeedMainThread() {
     if (!g_ppGameState || !g_Off.contractTimeControl) return 3;
     __try {
         auto* gs = reinterpret_cast<uint8_t*>(*g_ppGameState);
@@ -426,7 +611,7 @@ static int SafeReadGameSpeed() {
     }
 }
 
-static void SafeSetGameSpeed(int speed1to5) {
+static void SafeSetGameSpeedMainThread(int speed1to5) {
     if (!g_ppGameState || !g_FnSetGameSpeed || !g_Off.contractTimeControl) return;
     int clamped = (speed1to5 < 1) ? 1 : ((speed1to5 > 5) ? 5 : speed1to5);
     __try {
@@ -439,24 +624,34 @@ static void SafeSetGameSpeed(int speed1to5) {
 
 static void ApplyPureWatchMode(bool enable) {
     g_PureWatchMode.store(enable, std::memory_order_relaxed);
-    // When our map-only CGui::RenderRecursive hook is active, keep g_pbNoGui = 0 so
-    // mapicons_container (scaled unit counters & battle bubbles) stays 100% visible
-    // while ALL vanilla HUD & Mod Scripted GUIs are hidden! Only fall back to g_pbNoGui if unavailable.
+    g_UserManualPausedInWatch = false;
     bool useMapOnlyRender = g_DetourGuiRenderRec.installed && g_Off.contractMapIconScale;
     if (g_pbNoGui) {
         *g_pbNoGui = (enable && !useMapOnlyRender) ? 1 : 0;
     }
-    // Auto-enter Observer Mode when starting Pure Watch Mode from Player Mode (so AI runs the country
-    // and no events pause/interrupt watching), and restore Player control cleanly on exit!
+
+    // Unconditionally suppress vanilla event popups during Pure Watch (prevents invisible-modal softlock
+    // if user has AllowEventsInObserver=1 in INI!), restoring previous value on exit.
+    if (g_pbShowEvents) {
+        if (enable) {
+            if (!g_HasSavedShowEventsBeforePureWatch) {
+                g_SavedShowEventsBeforePureWatch = *g_pbShowEvents;
+                g_HasSavedShowEventsBeforePureWatch = true;
+            }
+            *g_pbShowEvents = 0;
+        } else if (g_HasSavedShowEventsBeforePureWatch) {
+            *g_pbShowEvents = g_SavedShowEventsBeforePureWatch;
+            g_HasSavedShowEventsBeforePureWatch = false;
+        }
+    }
+
     if (enable) {
         int32_t pTag = 0, oTag = 0;
         if (g_Off.contractObserveSwitch && SafeReadGameStateTags(pTag, oTag) && pTag > 0) {
             g_LastPlayerTagBeforeObs.store(pTag, std::memory_order_relaxed);
             if (SafeExecuteObserverToggle(0, pTag)) {
                 g_PureWatchAutoObservedTag = pTag;
-                if (g_pbShowEvents && !g_Config.allowEventsInObserver.load(std::memory_order_relaxed)) {
-                    *g_pbShowEvents = 0;
-                }
+                if (g_pbShowEvents) *g_pbShowEvents = 0;
                 Log("Pure Watch Mode auto-switched Player (#%d) -> Observer.", pTag);
             }
         } else {
@@ -465,18 +660,18 @@ static void ApplyPureWatchMode(bool enable) {
     } else if (g_PureWatchAutoObservedTag > 0) {
         int32_t restoreTag = g_PureWatchAutoObservedTag;
         g_PureWatchAutoObservedTag = 0;
-        if (IsInActualMatch() && g_Off.contractObserveSwitch) {
+        if (SafeIsInGameIdlerActive() && g_Off.contractObserveSwitch) {
             int32_t pTag = 0, oTag = 0;
             if (SafeReadGameStateTags(pTag, oTag) && pTag <= 0) {
                 if (SafeExecuteObserverToggle(restoreTag, 0)) {
                     if (g_pbShowEvents) *g_pbShowEvents = 1;
-                    Log("Pure Watch Mode exited -> restored Player (#%d) & g_bShowEvents=1.", restoreTag);
+                    if (g_pbHumanAI && *g_pbHumanAI != 0) *g_pbHumanAI = 0;
+                    Log("Pure Watch Mode exited -> restored Player (#%d), g_bShowEvents=1, human_ai=0.", restoreTag);
                 }
             }
         }
     }
-    // Auto-disable Fog of War in Pure Watch Mode so all armies, 兵牌 & battles across the globe
-    // are immediately visible (instead of '?' fog bubbles), restoring previous FOW state on exit!
+
     if (g_pbFow) {
         if (enable) {
             if (!g_HasSavedFowBeforePureWatch) {
@@ -496,6 +691,7 @@ static void ApplyPureWatchMode(bool enable) {
             }
         }
     }
+
     if (g_Off.contractUnitBoost) {
         if (!g_SavedOrigUnitFloats) {
             for (int i = 0; i < kNumUnitFloatDefines; ++i) {
@@ -503,8 +699,6 @@ static void ApplyPureWatchMode(bool enable) {
             }
             g_SavedOrigUnitFloats = true;
         }
-        // Indices: 0=UNITS_ICONS_DISTANCE_CUTOFF, 1=UNITS_DISTANCE_CUTOFF, 2=UNIT_ARROW_DISTANCE_CUTOFF,
-        // 3..6 = MAP_ICONS_*_GROUP_CAM_DISTANCE, 7=LAND_COMBAT_DISTANCE_CUTOFF, 8=NAVAL_COMBAT_DISTANCE_CUTOFF
         static const float kMult[kNumUnitFloatDefines] = { 3.5f, 3.5f, 3.5f, 2.8f, 2.8f, 2.8f, 2.8f, 3.5f, 3.5f };
         for (int i = 0; i < kNumUnitFloatDefines; ++i) {
             if (!g_pUnitFloats[i]) continue;
@@ -518,10 +712,6 @@ static void ApplyPureWatchMode(bool enable) {
 
 // ============================================================================
 // True Unit Counter (兵牌) Scaling & Map-Only Pure Watch Renderer
-// NOTE: Do NOT touch CGuiNode::+0x144! Clausewitz natively sets +0x144=1 on
-// CContainerWindow/CGridBox/CInstantTextObject and +0x144=0 on CSprite so that
-// CGuiNode::PrepareRender automatically cancels CSprite's (-W/2,+H/2) origin
-// and keeps sprites + division count numbers pixel-locked on the province!
 // ============================================================================
 static uint8_t* SafeGetMapIconsContainerNode() {
     if (!g_ppMapIconManager || !g_Off.contractMapIconScale) return nullptr;
@@ -556,7 +746,6 @@ static void SafeApplyUnitCounterScales(float targetScale, bool forceRestore) {
             auto** items = *reinterpret_cast<uint8_t***>(bucket);
             if (!items) continue;
 
-            // Check first non-null icon's vtable to identify Unit Counter / Combat buckets in O(1)
             void** firstVt = nullptr;
             for (int32_t i = 0; i < count; ++i) {
                 if (items[i]) { firstVt = *reinterpret_cast<void***>(items[i]); break; }
@@ -567,8 +756,6 @@ static void SafeApplyUnitCounterScales(float targetScale, bool forceRestore) {
                                   (g_VtNavalCombat && firstVt == g_VtNavalCombat);
             if (!isUnitBucket && !isCombatBucket) continue;
 
-            // Shrink/enlarge unit counters as selected, while keeping combat bubbles crisp (>=1.0x)
-            // so land & naval battles ALWAYS pop out clearly even when 兵牌 are shrunk to 0.6x!
             float bucketScale = 1.0f;
             if (customScale) {
                 if (isUnitBucket) {
@@ -606,7 +793,7 @@ static void __fastcall Hook_CGui_RenderRecursive(
     auto orig = reinterpret_cast<GuiRenderRecursiveFn>(g_DetourGuiRenderRec.trampoline);
 
     bool pureWatch = g_PureWatchMode.load(std::memory_order_relaxed);
-    if (t_RenderDepth > 0 || (!pureWatch && !g_UnitScaleWasActive)) {
+    if (t_RenderDepth > 0 || (!pureWatch && !g_UnitScaleWasActive.load(std::memory_order_relaxed))) {
         orig(pGui, pPos, pRoot, pClip, pBatch, pHit1, pHit2, scale);
         return;
     }
@@ -616,17 +803,19 @@ static void __fastcall Hook_CGui_RenderRecursive(
         ~DepthGuard() { --t_RenderDepth; }
     } depthGuard;
 
-    if (!IsInActualMatch()) {
-        // Exited to Main Menu / Lobby while Pure Watch or custom unit scale was active -> auto-cleanup!
-        if (pureWatch) {
-            ApplyPureWatchMode(false);
-        }
-        g_UnitScaleWasActive = false;
+    if (!SafeIsInGameIdlerActive()) {
+        // Exited to Main Menu / Lobby while Pure Watch or custom unit scale was active -> safe cleanup!
+        g_SnapInMatch.store(false, std::memory_order_relaxed);
         g_FrameIsObserver.store(false, std::memory_order_relaxed);
         g_FrameObsTag.store(0, std::memory_order_relaxed);
         g_LastPlayerTagBeforeObs.store(0, std::memory_order_relaxed);
+        g_UnitScaleWasActive.store(false, std::memory_order_relaxed);
         if (GetCurrentThreadId() == g_MainThreadId.load(std::memory_order_relaxed)) {
+            if (pureWatch) ApplyPureWatchMode(false);
             g_WinPtrCache.clear();
+            g_CampaignCasLedger.clear();
+        } else if (pureWatch) {
+            RequestEngineFlagAction(EngineFlagAction::ExitPureWatchMode);
         }
         orig(pGui, pPos, pRoot, pClip, pBatch, pHit1, pHit2, scale);
         return;
@@ -639,10 +828,10 @@ static void __fastcall Hook_CGui_RenderRecursive(
             float targetScale = static_cast<float>(effPct) / 100.0f;
             if (std::fabs(targetScale - 1.0f) > 0.01f) {
                 SafeApplyUnitCounterScales(targetScale, false);
-                g_UnitScaleWasActive = true;
-            } else if (g_UnitScaleWasActive) {
+                g_UnitScaleWasActive.store(true, std::memory_order_relaxed);
+            } else if (g_UnitScaleWasActive.load(std::memory_order_relaxed)) {
                 SafeApplyUnitCounterScales(1.0f, true);
-                g_UnitScaleWasActive = false;
+                g_UnitScaleWasActive.store(false, std::memory_order_relaxed);
             }
 
             if (pureWatch) {
@@ -651,7 +840,6 @@ static void __fastcall Hook_CGui_RenderRecursive(
                 }
             }
         } else if (pureWatch) {
-            // Suppress CGui::RenderTop (floating sea-zone / hover tooltips) during Pure Watch cinema view
             return;
         }
     }
@@ -677,12 +865,15 @@ static void DecodeParadoxDate(int32_t rawHours, int& y, int& m, int& d) {
     m = 12; d = 31;
 }
 
-static int SafeCollectWarStatsPod(int32_t& outDateRaw, int64_t& outTotalCas, int& outWarring,
-                                  void** outTopCountries, int64_t* outTopCas, int maxTop) {
+struct RawCountryCas {
+    int32_t tag = 0;
+    void*   countryPtr = nullptr;
+    int64_t activeCas = 0;
+};
+
+static int SafeCollectAllCountryCasPod(int32_t& outDateRaw, RawCountryCas* outBuf, int maxCount) {
     outDateRaw = 0;
-    outTotalCas = 0;
-    outWarring = 0;
-    int topCnt = 0;
+    int n = 0;
     if (!g_ppGameState || !g_Off.contractWarStats) return 0;
     __try {
         auto* gs = reinterpret_cast<uint8_t*>(*g_ppGameState);
@@ -694,32 +885,18 @@ static int SafeCollectWarStatsPod(int32_t& outDateRaw, int64_t& outTotalCas, int
         int32_t count = *reinterpret_cast<int32_t*>(gs + g_Off.gsCountriesArr + 0x0C);
         if (!countries || count <= 0 || count > 2048) return 0;
 
-        for (int32_t i = 0; i < count; ++i) {
+        for (int32_t i = 0; i < count && n < maxCount; ++i) {
             uint8_t* pCountry = countries[i];
             if (!pCountry) continue;
             void* pDip = *reinterpret_cast<void**>(pCountry + g_Off.countryDiplomacy);
             if (!pDip) continue;
             int64_t cas = g_FnDipGetCasualties(pDip);
-            if (cas <= 0 || cas > 500000000LL) continue; // sanity guard
-            outTotalCas += cas;
-            ++outWarring;
-
-            if (topCnt < maxTop) {
-                outTopCountries[topCnt] = pCountry;
-                outTopCas[topCnt] = cas;
-                ++topCnt;
-            } else {
-                int minIdx = 0;
-                for (int k = 1; k < topCnt; ++k) {
-                    if (outTopCas[k] < outTopCas[minIdx]) minIdx = k;
-                }
-                if (cas > outTopCas[minIdx]) {
-                    outTopCountries[minIdx] = pCountry;
-                    outTopCas[minIdx] = cas;
-                }
-            }
+            if (cas < 0 || cas > 5000000000LL) cas = 0;
+            int32_t tag = *reinterpret_cast<int32_t*>(pCountry + 0x08);
+            if (tag <= 0) tag = i + 1;
+            outBuf[n++] = { tag, pCountry, cas };
         }
-        return topCnt;
+        return n;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
     }
@@ -731,28 +908,60 @@ static void RefreshWarWatchStatsOnMainThread() {
     if (now - g_LastWarScanMs < 1000) return;
     g_LastWarScanMs = now;
 
+    static RawCountryCas s_RawBuf[2048];
     int32_t rawDate = 0;
-    int64_t totalCas = 0;
-    int warring = 0;
-    void* topPtrs[16] = {};
-    int64_t topCas[16] = {};
-    int topCnt = SafeCollectWarStatsPod(rawDate, totalCas, warring, topPtrs, topCas, 16);
+    int cnt = SafeCollectAllCountryCasPod(rawDate, s_RawBuf, 2048);
 
+    const bool useCumulative = g_Config.cumulativeCasualties.load(std::memory_order_relaxed);
     WarWatchSnapshot snap;
     snap.valid = true;
+    snap.isCumulative = useCumulative;
     DecodeParadoxDate(rawDate, snap.year, snap.month, snap.day);
-    snap.totalCasualties = totalCas;
-    snap.warringNations = warring;
 
-    for (int i = 0; i < topCnt; ++i) {
-        char nameBuf[128] = {};
-        size_t len = 0;
-        if (SafeReadCStringBytes(reinterpret_cast<uint8_t*>(topPtrs[i]) + 0x10, nameBuf, sizeof(nameBuf), &len)) {
-            snap.topNations.push_back({ std::string(nameBuf, len), topCas[i] });
+    std::vector<NationCasualtyEntry> entries;
+    entries.reserve(64);
+
+    for (int i = 0; i < cnt; ++i) {
+        const auto& r = s_RawBuf[i];
+        auto& rec = g_CampaignCasLedger[r.tag];
+        // If active war casualties dropped sharply (war ended in peace conference!), archive peak into campaign ledger
+        if (r.activeCas < rec.lastActive) {
+            rec.archived += (rec.lastActive - r.activeCas);
+        }
+        rec.lastActive = r.activeCas;
+
+        int64_t displayCas = useCumulative ? (rec.archived + r.activeCas) : r.activeCas;
+        if (displayCas <= 0) continue;
+
+        char nameBuf[256] = {};
+        size_t nameLen = 0;
+        if (SafeReadCStringBytes(reinterpret_cast<uint8_t*>(r.countryPtr) + 0x10, nameBuf, sizeof(nameBuf), &nameLen)) {
+            rec.lastName.assign(nameBuf, nameLen);
+        }
+        if (rec.lastName.empty()) continue;
+
+        snap.totalCasualties += displayCas;
+        ++snap.warringNations;
+        entries.push_back({ r.tag, rec.lastName, displayCas });
+    }
+
+    std::sort(entries.begin(), entries.end(),
+        [](const NationCasualtyEntry& a, const NationCasualtyEntry& b) { return a.casualties > b.casualties; });
+    if (entries.size() > 16) entries.resize(16);
+
+    // Disambiguate civil war duplicate country names in Top-16 (e.g. D01/D02)
+    std::unordered_map<std::string, int> nameCounts;
+    for (const auto& e : entries) ++nameCounts[e.name];
+    for (auto& e : entries) {
+        if (nameCounts[e.name] > 1) {
+            char suffix[24];
+            _snprintf_s(suffix, sizeof(suffix), _TRUNCATE, " (#%d)", e.tag);
+            e.name += suffix;
         }
     }
-    std::sort(snap.topNations.begin(), snap.topNations.end(),
-        [](const NationCasualtyEntry& a, const NationCasualtyEntry& b) { return a.casualties > b.casualties; });
+
+    snap.topNations = std::move(entries);
+    snap.generation = ++g_WarWatchGen;
 
     std::lock_guard<std::mutex> lk(g_WarWatchMutex);
     g_WarWatchSnap = std::move(snap);
@@ -761,7 +970,8 @@ static void RefreshWarWatchStatsOnMainThread() {
 static void ProcessPendingMainThreadFlags() {
     uint32_t mask = g_PendingFlagMask.exchange(0, std::memory_order_relaxed);
     int reqSpeed = g_PendingSetSpeed.exchange(0, std::memory_order_relaxed);
-    if (mask == 0 && reqSpeed == 0) return;
+    int32_t reqObsTag = g_PendingObserveTag.exchange(0, std::memory_order_relaxed);
+    if (mask == 0 && reqSpeed == 0 && reqObsTag == 0) return;
 
     auto flip = [](volatile uint8_t* p, const char* name) {
         if (!p) return;
@@ -775,11 +985,23 @@ static void ProcessPendingMainThreadFlags() {
         SafeRefreshFowMap();
     }
     if (mask & (1u << (int)EngineFlagAction::TogglePause)) {
-        bool nowPaused = SafeIsGamePaused();
-        SafeSetGamePaused(!nowPaused);
+        bool nowPaused = SafeIsGamePausedMainThread();
+        SafeSetGamePausedMainThread(!nowPaused);
+        if (g_PureWatchMode.load(std::memory_order_relaxed)) {
+            g_UserManualPausedInWatch = !nowPaused;
+        }
     }
     if (reqSpeed >= 1 && reqSpeed <= 5) {
-        SafeSetGameSpeed(reqSpeed);
+        SafeSetGameSpeedMainThread(reqSpeed);
+    }
+    if (reqObsTag > 0 && g_Off.contractObserveSwitch) {
+        if (SafeExecuteObserverToggle(0, reqObsTag)) {
+            if (g_pbShowEvents && (!g_Config.allowEventsInObserver.load(std::memory_order_relaxed) ||
+                                   g_PureWatchMode.load(std::memory_order_relaxed))) {
+                *g_pbShowEvents = 0;
+            }
+            Log("Leaderboard click -> observing Country #%d.", reqObsTag);
+        }
     }
     if (mask & (1u << (int)EngineFlagAction::ExitPureWatchMode)) {
         if (g_PureWatchMode.load(std::memory_order_relaxed)) {
@@ -788,7 +1010,7 @@ static void ProcessPendingMainThreadFlags() {
     } else if (mask & (1u << (int)EngineFlagAction::EnterPureWatchMode)) {
         if (!g_PureWatchMode.load(std::memory_order_relaxed)) {
             ApplyPureWatchMode(true);
-            g_LastWarScanMs = 0; // force immediate war stats refresh
+            g_LastWarScanMs = 0;
         }
     }
     if (mask & (1u << (int)EngineFlagAction::ToggleObserverMode)) {
@@ -806,7 +1028,9 @@ static void ProcessPendingMainThreadFlags() {
                 int32_t target = (oTag > 0) ? oTag : g_LastPlayerTagBeforeObs.load(std::memory_order_relaxed);
                 if (target > 0 && SafeExecuteObserverToggle(target, 0)) {
                     if (g_pbShowEvents) *g_pbShowEvents = 1;
-                    Log("Switched Observer -> Player (#%d) and restored g_bShowEvents=1.", target);
+                    // Auto-reset human_ai so AI doesn't silently keep driving the player's nation after takeover!
+                    if (g_pbHumanAI && *g_pbHumanAI != 0) *g_pbHumanAI = 0;
+                    Log("Switched Observer -> Player (#%d), restored g_bShowEvents=1 & human_ai=0.", target);
                 }
             }
         }
@@ -816,8 +1040,39 @@ static void ProcessPendingMainThreadFlags() {
 static void __fastcall Hook_CScriptedWindowManager_Update(void* pMgr) {
     g_MainThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
     uint64_t nowMs = GetTickCount64();
+    uint64_t deltaMs = (g_PrevTickMs > 0 && nowMs >= g_PrevTickMs && (nowMs - g_PrevTickMs) < 5000ULL)
+        ? (nowMs - g_PrevTickMs) : 16ULL;
+    g_PrevTickMs = nowMs;
     g_LastInGameTickMs.store(nowMs, std::memory_order_relaxed);
+
     ProcessPendingMainThreadFlags();
+
+    const bool actualMatch = SafeIsInGameIdlerActive();
+    const bool isPaused    = actualMatch ? SafeIsGamePausedMainThread() : false;
+    const int  gameSpeed   = actualMatch ? SafeReadGameSpeedMainThread() : 3;
+
+    // Pure Watch Auto-Unpause (timelapse keep-running, yields to user's manual Pause click!)
+    if (actualMatch && g_PureWatchMode.load(std::memory_order_relaxed) &&
+        g_Config.autoUnpausePureWatch.load(std::memory_order_relaxed) &&
+        isPaused && !g_UserManualPausedInWatch && (nowMs - g_LastAutoUnpauseMs >= 200ULL)) {
+        SafeSetGamePausedMainThread(false);
+        g_LastAutoUnpauseMs = nowMs;
+    }
+
+    // Pause-safe decay of forced command tokens & manual-open grace windows (never expire while paused!)
+    if (!isPaused) {
+        DecayForcedObserverCmds(deltaMs);
+        auto decayGrace = [&](std::atomic<uint64_t>& rem) {
+            uint64_t cur = rem.load(std::memory_order_relaxed);
+            if (cur > 0) {
+                uint64_t next = (cur > deltaMs) ? (cur - deltaMs) : 0ULL;
+                rem.compare_exchange_strong(cur, next, std::memory_order_relaxed);
+            }
+        };
+        decayGrace(g_PanelGraceUnpausedRemMs);
+        decayGrace(g_MiscOpenerGraceUnpausedRemMs);
+    }
+
     RefreshWarWatchStatsOnMainThread();
 
     int32_t playerTag = 0, obsTag = 0;
@@ -827,19 +1082,27 @@ static void __fastcall Hook_CScriptedWindowManager_Update(void* pMgr) {
         g_LastPlayerTagBeforeObs.store(playerTag, std::memory_order_relaxed);
     }
 
-    // Hoist per-frame scalars once so CScriptedWindow::Update & CIsAITrigger::Eval skip redundant reads!
+    // Publish lock-free snapshot for DX11 overlay & WH_GETMESSAGE (zero cross-thread vfunc calls!)
+    g_SnapInMatch.store(actualMatch, std::memory_order_relaxed);
+    g_SnapIsObserver.store(actualMatch && isObserver, std::memory_order_relaxed);
+    g_SnapCanSwitchToPlayer.store((obsTag > 0) || (g_LastPlayerTagBeforeObs.load(std::memory_order_relaxed) > 0), std::memory_order_relaxed);
+    g_SnapIsPaused.store(isPaused, std::memory_order_relaxed);
+    g_SnapGameSpeed.store(gameSpeed, std::memory_order_relaxed);
+    if (g_pbFow)     g_SnapFowEnabled.store(*g_pbFow != 0, std::memory_order_relaxed);
+    if (g_pbHumanAI) g_SnapHumanAiEnabled.store(*g_pbHumanAI != 0, std::memory_order_relaxed);
+
+    // Hoist per-frame scalars for CScriptedWindow::Update & CIsAITrigger::Eval
     g_FrameIsObserver.store(isObserver, std::memory_order_relaxed);
     g_FrameObsTag.store(obsTag, std::memory_order_relaxed);
-    g_FrameWithinGrace = g_Config.allowManualClickOpen.load(std::memory_order_relaxed) &&
-        (nowMs - g_LastUserSguiClickMs.load(std::memory_order_relaxed) <= 2500ULL);
+    const bool manualEnabled = g_Config.allowManualClickOpen.load(std::memory_order_relaxed);
+    g_FrameWithinPanelGrace      = manualEnabled && (g_PanelGraceUnpausedRemMs.load(std::memory_order_relaxed) > 0);
+    g_FrameWithinMiscOpenerGrace = manualEnabled && (g_MiscOpenerGraceUnpausedRemMs.load(std::memory_order_relaxed) > 0);
 
-    // Clear temporary manual-open flags when observed country changes
     if (obsTag != g_LastObservedTagForManual) {
         g_LastObservedTagForManual = obsTag;
         ClearUserOpenedWindows();
     }
 
-    // Auto-disable FOW when entering observer mode (if user opted in via INI)
     if (isObserver && !g_WasInObserverLastFrame && g_Config.autoDisableFowInObserver.load()) {
         if (g_pbFow && *g_pbFow != 0) {
             *g_pbFow = 0;
@@ -849,13 +1112,16 @@ static void __fastcall Hook_CScriptedWindowManager_Update(void* pMgr) {
     }
     g_WasInObserverLastFrame = isObserver;
 
-    // Auto-fix vanilla Play-as-Observed bug & optional AllowEventsInObserver
+    // Auto-fix vanilla Play-as-Observed bug & optional AllowEventsInObserver (never re-enable in Pure Watch!)
     if (g_pbShowEvents && hasGs) {
-        if (playerTag > 0 && g_Config.autoFixPlayAsObservedEvents.load() && *g_pbShowEvents == 0) {
+        if (g_PureWatchMode.load(std::memory_order_relaxed)) {
+            if (*g_pbShowEvents != 0) *g_pbShowEvents = 0;
+        } else if (playerTag > 0 && g_Config.autoFixPlayAsObservedEvents.load() && *g_pbShowEvents == 0) {
             *g_pbShowEvents = 1;
             Log("Auto-fixed g_bShowEvents 0 -> 1 after taking control of Tag #%d.", playerTag);
-        } else if (isObserver && g_Config.allowEventsInObserver.load() && *g_pbShowEvents == 0) {
-            *g_pbShowEvents = 1;
+        } else if (isObserver) {
+            bool wantEvts = g_Config.allowEventsInObserver.load(std::memory_order_relaxed);
+            if (wantEvts && *g_pbShowEvents == 0) *g_pbShowEvents = 1;
         }
     }
 
@@ -891,38 +1157,109 @@ static bool __fastcall Hook_CIsAITrigger_Eval(void* pTrigger, void* pScope) {
     return orig(pTrigger, pScope);
 }
 
+static bool IsMiscOpenerClick(void* pWin, void* pBtnNameStr) {
+    char keyBuf[260], winBuf[260], parBuf[260];
+    size_t kLen = 0, wLen = 0, pLen = 0;
+    char keyLow[260] = {}, winLow[260] = {};
+    if (SafeReadTemplateStrings(pWin, keyBuf, sizeof(keyBuf), &kLen, winBuf, sizeof(winBuf), &wLen, parBuf, sizeof(parBuf), &pLen)) {
+        CopyToLower(keyBuf, kLen, keyLow, sizeof(keyLow));
+        CopyToLower(winBuf, wLen, winLow, sizeof(winLow));
+    }
+    char btnBuf[128] = {}, btnLow[128] = {};
+    size_t bLen = 0;
+    if (pBtnNameStr && SafeReadCStringBytes(reinterpret_cast<const uint8_t*>(pBtnNameStr), btnBuf, sizeof(btnBuf), &bLen)) {
+        CopyToLower(btnBuf, bLen, btnLow, sizeof(btnLow));
+    }
+    static const char* kOpenerHints[] = {
+        "opener", "open_startup", "welcome", "info_screen", "startup", "topbar", "top_bar", "help", "lore"
+    };
+    for (const char* kw : kOpenerHints) {
+        if (ContainsAny(keyLow, winLow, kw) || (btnLow[0] && std::strstr(btnLow, kw) != nullptr)) {
+            return true;
+        }
+    }
+    return ContainsTokenAny(keyLow, winLow, "intro") || ContainsToken(btnLow, "intro");
+}
+
 static void __fastcall Hook_CScriptedWindow_OnButtonClick(void* pWin, void* pBtnNameStr) {
-    // Mark manual user click timestamp so newly opened mechanic windows get a 2.5s grace pass!
-    g_LastUserSguiClickMs.store(GetTickCount64(), std::memory_order_relaxed);
+    // Pause-safe 2.5s manual-open grace: regular mechanic click -> IndependentPanel only;
+    // topbar/opener button click (e.g. TNO '?' or TFR 'open_startup_gui') -> ALSO opens MiscPopup cleanly!
+    g_PanelGraceUnpausedRemMs.store(2500ULL, std::memory_order_relaxed);
+    if (IsMiscOpenerClick(pWin, pBtnNameStr)) {
+        g_MiscOpenerGraceUnpausedRemMs.store(2500ULL, std::memory_order_relaxed);
+    }
     ScopedSpoofHuman guard(g_Config.spoofObservedAsHumanInUi.load(std::memory_order_relaxed));
     auto orig = reinterpret_cast<ScriptedWinClickFn>(g_DetourWinClick.trampoline);
     orig(pWin, pBtnNameStr);
 }
 
-template <HookEngine::VTableHook* H>
-static uint64_t __fastcall Hook_UiViewSpoofWrapper(void* pThis, uint64_t a2, uint64_t a3, uint64_t a4) {
+template <size_t Idx>
+static uint64_t __fastcall Hook_ViewSpoofSlot(void* pThis, uint64_t a2, uint64_t a3, uint64_t a4) {
     ScopedSpoofHuman guard(g_Config.spoofObservedAsHumanInUi.load(std::memory_order_relaxed));
-    auto orig = reinterpret_cast<GenericVFuncFn>(H->origFn);
+    auto orig = reinterpret_cast<GenericVFuncFn>(g_ViewSpoofHooks[Idx].origFn);
     return orig(pThis, a2, a3, a4);
 }
 
-template <HookEngine::VTableHook* H>
-static uint64_t __fastcall Hook_ForcedCmdSpoofWrapper(void* pCmd, uint64_t a2, uint64_t a3, uint64_t a4) {
-    bool isForced = IsWithinForcedObserverCmdWindow();
+template <size_t Idx>
+static uint64_t __fastcall Hook_CmdSpoofSlot(void* pCmd, uint64_t a2, uint64_t a3, uint64_t a4) {
+    const bool isForced = MatchForcedObserverCmd(pCmd, g_CmdHookIsExec[Idx]);
     ScopedSpoofHuman guard(isForced && g_Config.spoofObservedAsHumanInUi.load(std::memory_order_relaxed));
-    auto orig = reinterpret_cast<GenericVFuncFn>(H->origFn);
+    auto orig = reinterpret_cast<GenericVFuncFn>(g_CmdSpoofHooks[Idx].origFn);
     return orig(pCmd, a2, a3, a4);
 }
 
-static bool EvaluateShouldSuppress(WinCategory cat, bool isObserver, bool userOpened) {
+template <size_t Idx>
+static void __fastcall Hook_AudioEffectSlot(void* pEffect, void* pScope, void* pArg3) {
+    if (g_Off.contractAudioMute && g_AudioStrOff[Idx] > 0 &&
+        g_Config.blockSuperEvents.load(std::memory_order_relaxed) &&
+        g_Config.muteBlockedSuperEvents.load(std::memory_order_relaxed) &&
+        (!g_Config.smartFilterOnlyInObserver.load(std::memory_order_relaxed) ||
+         g_FrameIsObserver.load(std::memory_order_relaxed))) {
+        char nameBuf[260] = {};
+        size_t len = 0;
+        if (SafeReadCStringBytes(reinterpret_cast<const uint8_t*>(pEffect) + g_AudioStrOff[Idx], nameBuf, sizeof(nameBuf), &len) &&
+            IsSuperEventAudioName(nameBuf, len)) {
+            return; // Muted blocked super-event music/sound blast!
+        }
+    }
+    auto orig = reinterpret_cast<AudioEffectExecFn>(g_AudioHooks[Idx].origFn);
+    orig(pEffect, pScope, pArg3);
+}
+
+static void* const kViewSpoofTramps[kMaxViewSpoofHooks] = {
+    (void*)&Hook_ViewSpoofSlot<0>,  (void*)&Hook_ViewSpoofSlot<1>,  (void*)&Hook_ViewSpoofSlot<2>,  (void*)&Hook_ViewSpoofSlot<3>,
+    (void*)&Hook_ViewSpoofSlot<4>,  (void*)&Hook_ViewSpoofSlot<5>,  (void*)&Hook_ViewSpoofSlot<6>,  (void*)&Hook_ViewSpoofSlot<7>,
+    (void*)&Hook_ViewSpoofSlot<8>,  (void*)&Hook_ViewSpoofSlot<9>,  (void*)&Hook_ViewSpoofSlot<10>, (void*)&Hook_ViewSpoofSlot<11>,
+    (void*)&Hook_ViewSpoofSlot<12>, (void*)&Hook_ViewSpoofSlot<13>, (void*)&Hook_ViewSpoofSlot<14>, (void*)&Hook_ViewSpoofSlot<15>
+};
+
+static void* const kCmdSpoofTramps[kMaxCmdSpoofHooks] = {
+    (void*)&Hook_CmdSpoofSlot<0>,  (void*)&Hook_CmdSpoofSlot<1>,  (void*)&Hook_CmdSpoofSlot<2>,  (void*)&Hook_CmdSpoofSlot<3>,
+    (void*)&Hook_CmdSpoofSlot<4>,  (void*)&Hook_CmdSpoofSlot<5>,  (void*)&Hook_CmdSpoofSlot<6>,  (void*)&Hook_CmdSpoofSlot<7>,
+    (void*)&Hook_CmdSpoofSlot<8>,  (void*)&Hook_CmdSpoofSlot<9>,  (void*)&Hook_CmdSpoofSlot<10>, (void*)&Hook_CmdSpoofSlot<11>,
+    (void*)&Hook_CmdSpoofSlot<12>, (void*)&Hook_CmdSpoofSlot<13>, (void*)&Hook_CmdSpoofSlot<14>, (void*)&Hook_CmdSpoofSlot<15>,
+    (void*)&Hook_CmdSpoofSlot<16>, (void*)&Hook_CmdSpoofSlot<17>, (void*)&Hook_CmdSpoofSlot<18>, (void*)&Hook_CmdSpoofSlot<19>,
+    (void*)&Hook_CmdSpoofSlot<20>, (void*)&Hook_CmdSpoofSlot<21>, (void*)&Hook_CmdSpoofSlot<22>, (void*)&Hook_CmdSpoofSlot<23>,
+    (void*)&Hook_CmdSpoofSlot<24>, (void*)&Hook_CmdSpoofSlot<25>, (void*)&Hook_CmdSpoofSlot<26>, (void*)&Hook_CmdSpoofSlot<27>,
+    (void*)&Hook_CmdSpoofSlot<28>, (void*)&Hook_CmdSpoofSlot<29>, (void*)&Hook_CmdSpoofSlot<30>, (void*)&Hook_CmdSpoofSlot<31>,
+    (void*)&Hook_CmdSpoofSlot<32>, (void*)&Hook_CmdSpoofSlot<33>
+};
+
+static void* const kAudioEffectTramps[kNumAudioHooks] = {
+    (void*)&Hook_AudioEffectSlot<0>, (void*)&Hook_AudioEffectSlot<1>,
+    (void*)&Hook_AudioEffectSlot<2>, (void*)&Hook_AudioEffectSlot<3>
+};
+
+static bool EvaluateShouldSuppress(WinCategory cat, int customRule, bool isObserver, bool userOpened) {
     bool smartActive = !g_Config.smartFilterOnlyInObserver.load(std::memory_order_relaxed) || isObserver;
     if (!smartActive) return false;
 
+    // User INI [SguiAllow] / [SguiBlock] overrides take top priority!
+    if (customRule > 0) return false;
+    if (customRule < 0) return true;
+
     if (cat == WinCategory::EmbeddedHud) {
         return !g_Config.preserveEmbeddedHud.load(std::memory_order_relaxed);
-    }
-    if (cat == WinCategory::MiscPopup) {
-        return g_Config.blockMiscPopups.load(std::memory_order_relaxed);
     }
     if (cat == WinCategory::SuperEvent) {
         return g_Config.blockSuperEvents.load(std::memory_order_relaxed);
@@ -930,26 +1267,36 @@ static bool EvaluateShouldSuppress(WinCategory cat, bool isObserver, bool userOp
     if (userOpened && g_Config.allowManualClickOpen.load(std::memory_order_relaxed)) {
         return false;
     }
+    if (cat == WinCategory::MiscPopup) {
+        return g_Config.blockMiscPopups.load(std::memory_order_relaxed);
+    }
     return g_Config.blockIndependentPanels.load(std::memory_order_relaxed);
 }
 
 static void __fastcall Hook_CScriptedWindow_Update(void* pWin, bool forceUpdate) {
     bool isObserver = g_FrameIsObserver.load(std::memory_order_relaxed);
-    bool withinManualGrace = g_FrameWithinGrace;
     uint32_t curEpoch = g_UserOpenEpoch.load(std::memory_order_relaxed);
 
-    // O(1) Main-Thread pointer cache: zero string copies, zero heap allocs, zero locks on steady frames!
+    // O(1) Main-Thread pointer cache with secondary guiWinPtr generation guard (prevents mimalloc slab reuse leaks!)
     void* tmplPtr = SafeReadTemplatePtr(pWin);
+    void* guiPtr  = SafeReadGuiWinPtr(pWin);
     if (g_WinPtrCache.size() > 2048) g_WinPtrCache.clear();
     auto& meta = g_WinPtrCache[pWin];
-    if (meta.tmplPtr != tmplPtr || !meta.hasName) {
+    if (meta.tmplPtr != tmplPtr || meta.guiWinPtr != guiPtr || !meta.hasName) {
         meta.tmplPtr = tmplPtr;
-        char nameBuf[260];
-        size_t nameLen = 0;
-        if (SafeCopyTemplateNameBytes(pWin, nameBuf, sizeof(nameBuf), &nameLen)) {
-            meta.category = ClassifyWindow(nameBuf, nameLen, SafeHasParentWindow(pWin));
+        meta.guiWinPtr = guiPtr;
+        char keyBuf[260], winBuf[260], parBuf[260];
+        size_t kLen = 0, wLen = 0, pLen = 0;
+        if (SafeReadTemplateStrings(pWin, keyBuf, sizeof(keyBuf), &kLen, winBuf, sizeof(winBuf), &wLen, parBuf, sizeof(parBuf), &pLen)) {
+            char keyLow[260], winLow[260], parLow[260];
+            CopyToLower(keyBuf, kLen, keyLow, sizeof(keyLow));
+            CopyToLower(winBuf, wLen, winLow, sizeof(winLow));
+            CopyToLower(parBuf, pLen, parLow, sizeof(parLow));
+            meta.customRule = CheckCustomSguiRule(keyLow, winLow);
+            meta.category = ClassifyWindow(keyLow, winLow, parLow, SafeHasParentWindow(pWin));
             meta.hasName = true;
         } else {
+            meta.customRule = 0;
             meta.category = WinCategory::IndependentPanel;
             meta.hasName = false;
         }
@@ -967,12 +1314,19 @@ static void __fastcall Hook_CScriptedWindow_Update(void* pWin, bool forceUpdate)
     bool prevSuppressed = meta.suppressed;
     bool prevVisible = meta.isVisible;
 
+    bool withinGraceForThis = false;
+    if (meta.category == WinCategory::IndependentPanel) {
+        withinGraceForThis = g_FrameWithinPanelGrace;
+    } else if (meta.category == WinCategory::MiscPopup) {
+        withinGraceForThis = g_FrameWithinMiscOpenerGrace;
+    }
+
     bool effectiveUserOpened = meta.userOpened;
-    if (withinManualGrace && !prevVisible && meta.category == WinCategory::IndependentPanel) {
+    if (withinGraceForThis && !prevVisible) {
         effectiveUserOpened = true;
     }
 
-    bool shouldSuppress = meta.hasName && EvaluateShouldSuppress(meta.category, isObserver, effectiveUserOpened);
+    bool shouldSuppress = meta.hasName && EvaluateShouldSuppress(meta.category, meta.customRule, isObserver, effectiveUserOpened);
     bool needForce = forceUpdate || g_PendingForceRefresh.load(std::memory_order_relaxed) || (prevSuppressed && !shouldSuppress);
 
     if (shouldSuppress) {
@@ -990,13 +1344,14 @@ static void __fastcall Hook_CScriptedWindow_Update(void* pWin, bool forceUpdate)
     }
     meta.suppressed = false;
 
-    // Only pay SEH visibility read when tracking manual-open grace for blocked IndependentPanels
-    if (meta.hasName && meta.category == WinCategory::IndependentPanel &&
-        g_Config.blockIndependentPanels.load(std::memory_order_relaxed)) {
+    const bool trackGrace = meta.hasName &&
+        ((meta.category == WinCategory::IndependentPanel && g_Config.blockIndependentPanels.load(std::memory_order_relaxed)) ||
+         (meta.category == WinCategory::MiscPopup && g_Config.blockMiscPopups.load(std::memory_order_relaxed)));
+    if (trackGrace) {
         bool destroyed = false, vis = false;
         SafeGetGuiWindowVisibility(pWin, destroyed, vis);
         bool liveVis = (!destroyed && vis);
-        if (liveVis && !prevVisible && withinManualGrace) {
+        if (liveVis && !prevVisible && withinGraceForThis) {
             meta.userOpened = true;
         } else if (!liveVis) {
             meta.userOpened = false;
@@ -1015,7 +1370,9 @@ static bool __fastcall Hook_CSession_PostCommand(void* pSession, void* pCmd, boo
                 int32_t playerTag = 0, obsTag = 0;
                 if (SafeReadGameStateTags(playerTag, obsTag) && playerTag <= 0) {
                     effectiveForce = true;
-                    NoteForcedObserverCmd();
+                    NoteForcedObserverCmd(pCmd);
+                    // Clicking vanilla Decisions / Focuses / Diplomacy actions also grants IndependentPanel manual-open grace!
+                    g_PanelGraceUnpausedRemMs.store(2500ULL, std::memory_order_relaxed);
                 }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1026,21 +1383,41 @@ static bool __fastcall Hook_CSession_PostCommand(void* pSession, void* pCmd, boo
     return orig(pSession, pCmd, effectiveForce);
 }
 
-// Helper: resolve global byte flag via console string XREF
+// Helper: resolve global byte flag via console string XREF (clamped safely to .text!)
 static volatile uint8_t* ResolveFlagNearString(HMODULE hExe, const char* str, const char* pat,
                                                int dispOff, int insnLen, bool searchBefore, size_t maxDist = 0x60) {
     uint8_t* xref = HookEngine::FindStringLeaXref(hExe, str);
     if (!xref) return nullptr;
+    auto text = HookEngine::GetTextSection(hExe);
     uint8_t* start = searchBefore ? (xref - maxDist) : xref;
+    if (text.base && start < text.base) start = text.base;
     if (uint8_t* hit = HookEngine::ScanPatternRange(start, maxDist, pat)) {
         return HookEngine::ResolveRipRelative(hit, dispOff, insnLen);
     }
     return nullptr;
 }
 
+// Extract MsvcString member offset from audio effect Execute(this) prologue (register-agnostic via sig_x64::DecodeInsn)
+static uint32_t ExtractAudioEffectStringOffset(uint8_t* fnPtr) {
+    if (!fnPtr) return 0u;
+    size_t pos = 0;
+    while (pos < 0x38) {
+        const auto ins = sig_x64::DecodeInsn(fnPtr + pos, 0x38 - pos);
+        if (ins.len == 0) break;
+        // Look for LEA reg, [rcx + disp] where disp is in [0x20..0x180]
+        if (!ins.has_rip_rel && ins.opcode_off < ins.len && fnPtr[pos + ins.opcode_off] == 0x8Du &&
+            ins.base_reg == 1u && ins.disp_size > 0 && ins.disp32 >= 0x20 && ins.disp32 <= 0x180) {
+            return static_cast<uint32_t>(ins.disp32);
+        }
+        pos += ins.len;
+    }
+    return 0u;
+}
+
 // ============================================================================
-// 0-RVA Anchor-Verified Disk Signature Cache (powered by sig_engine::RvaDiskCache V4)
-// SHA-256 PE header fingerprint + CRC32 + live prologue byte anchors (<0.2ms warm boot)
+// 0-RVA Anchor-Verified Disk Signature Cache (sig_engine::RvaDiskCache V4)
+// + Optional JSON Hotfix Overrides (sig_engine::OverrideTable)
+// + Normalized Function Body Contracts (sig_engine::BodyContract)
 // ============================================================================
 enum CacheRvaSlot : uint32_t {
     kRvaMgrVtbl = 0,
@@ -1050,17 +1427,44 @@ enum CacheRvaSlot : uint32_t {
     kRvaGuiRenderRec,
     kRvaIsAiVtbl,
     kRvaInGameIdlerVtbl,
+    // Views
     kRvaVtFocusView,
     kRvaVtFocusInfo,
     kRvaVtDecView,
+    kRvaVtDipView,
+    kRvaVtTechView,
+    kRvaVtPolView,
+    kRvaVtEventWin,
+    kRvaVtScriptedDipPopup,
+    // Commands (17)
     kRvaVtCmdSgui,
     kRvaVtCmdFocus,
+    kRvaVtCmdBypassFocus,
+    kRvaVtCmdContFocus,
     kRvaVtCmdDec,
     kRvaVtCmdTDec,
+    kRvaVtCmdEventOpt,
+    kRvaVtCmdDipAct,
+    kRvaVtCmdResearch,
+    kRvaVtCmdUnlockRes,
+    kRvaVtCmdXorRes,
+    kRvaVtCmdAddIdea,
+    kRvaVtCmdAddAdv,
+    kRvaVtCmdRepIdea,
+    kRvaVtCmdRepAdv,
+    kRvaVtCmdRemIdea,
+    kRvaVtCmdRemAdv,
+    // Audio Effects (4)
+    kRvaVtPlaySong,
+    kRvaVtSoundEff,
+    kRvaVtScopedPlaySong,
+    kRvaVtScopedSoundEff,
+    // Map Icons (4)
     kRvaVtUnitsStack,
     kRvaVtUnitsStackGroup,
     kRvaVtLandCombat,
     kRvaVtNavalCombat,
+    // Globals (7)
     kRvaHumanAi,
     kRvaShowEvents,
     kRvaFow,
@@ -1068,11 +1472,13 @@ enum CacheRvaSlot : uint32_t {
     kRvaGameState,
     kRvaInGameIdler,
     kRvaMapIconManager,
+    // Functions (5)
     kRvaChangePlayerCtor,
     kRvaChangePlayerIsValid,
     kRvaChangePlayerExec,
     kRvaDipGetCasualties,
     kRvaSetGameSpeed,
+    // NDefines::NGraphics floats (9)
     kRvaUnitFloat0,
     kRvaCount = kRvaUnitFloat0 + kNumUnitFloatDefines
 };
@@ -1101,22 +1507,38 @@ enum CacheOffSlot : uint32_t {
     kOffIdlerIsPausedVf,
     kOffIdlerSetPausedVf,
     kOffGsSpeed,
+    kOffAudioSongStr,
+    kOffAudioSoundStr,
+    kOffAudioScopedSongStr,
+    kOffAudioScopedSoundStr,
     kOffCount
 };
 
 static uint64_t GetSigTableHash() {
-    static constexpr char kSchemaTag[] = "HOI4-Observer-Plus-v1.0-sig_engine-rva39-off23";
-    return sig_engine::Fnv1a64(kSchemaTag, sizeof(kSchemaTag) - 1u);
+    static constexpr char kSchemaTag[] = "HOI4-Observer-Plus-v1.1-sig_engine-rva61-off27";
+    uint64_t h = sig_engine::Fnv1a64(kSchemaTag, sizeof(kSchemaTag) - 1u);
+    static const sig_engine::BodyContract kContracts[] = {
+#define X(name, bind, dh1, dh2, bh1, bh2) { name, 0, dh1, dh2, bh1, bh2 },
+        OBSPLUS_BODY_CONTRACT_SLOTS(X)
+#undef X
+        { nullptr, 0, 0, 0, 0, 0 }
+    };
+    const size_t nContracts = (sizeof(kContracts) / sizeof(kContracts[0])) - 1u;
+    if (nContracts > 0) {
+        h ^= sig_engine::ComputeContractTableHash(kContracts, nContracts);
+    }
+    return h;
 }
 
 static void TryAppendByteAnchor(const sig_engine::PeView& pe,
                                 uint32_t fnRva,
                                 std::vector<sig_engine::CacheAnchorCheck>& anchors) {
-    if (!fnRva || !pe.IsTextRva(fnRva, 16u)) return;
-    const uint8_t* ptr = pe.RvaToPtr(fnRva, 16u);
+    if (!fnRva || !pe.IsTextRva(fnRva, 20u)) return;
+    const uint8_t* ptr = pe.RvaToPtr(fnRva, 20u);
     if (!ptr) return;
-    // Skip functions already patched by another plugin (e.g. hoi4_perf_accel.dll E9/FF hook)
-    if (ptr[0] == 0xE9u || ptr[0] == 0xFFu) return;
+    // Skip functions already patched by another plugin (CET ENDBR64-aware!)
+    const size_t cetOff = sig_x64::ResolveCetSafePatchOffset(ptr, 20u);
+    if (ptr[cetOff] == 0xE9u || ptr[cetOff] == 0xFFu || ptr[cetOff] == 0xEBu) return;
     sig_engine::CacheAnchorCheck a{};
     a.rva = fnRva;
     a.len = 16u;
@@ -1127,10 +1549,16 @@ static void TryAppendByteAnchor(const sig_engine::PeView& pe,
 static float* ResolveGraphicsFloatDefine(HMODULE hExe, const char* defineName) {
     uint8_t* xref = HookEngine::FindStringLeaXref(hExe, defineName);
     if (!xref) return nullptr;
-    // Standard Paradox NDefines float loader: 4C 8D 05 [float_global] 48 8D 15 [defineName]
-    uint8_t* prev = xref - 7;
-    if (prev[0] == 0x4C && prev[1] == 0x8D && prev[2] == 0x05) {
-        return reinterpret_cast<float*>(HookEngine::ResolveRipRelative(prev, 3, 7));
+    auto text = HookEngine::GetTextSection(hExe);
+    // Scan backwards up to 24 bytes for RIP-relative LEA into .data/.rdata (resilient to minor scheduling shifts!)
+    uint8_t* scanBeg = (xref > text.base + 24) ? (xref - 24) : text.base;
+    for (uint8_t* p = xref - 7; p >= scanBeg; --p) {
+        if ((p[0] == 0x4C || p[0] == 0x48) && p[1] == 0x8D && ((p[2] & 0xC7) == 0x05)) {
+            uint8_t* target = HookEngine::ResolveRipRelative(p, 3, 7);
+            if (target && target != xref) {
+                return reinterpret_cast<float*>(target);
+            }
+        }
     }
     return nullptr;
 }
@@ -1138,7 +1566,7 @@ static float* ResolveGraphicsFloatDefine(HMODULE hExe, const char* defineName) {
 static void EvaluateContracts() {
     g_Off.contractGameState  = (g_ppGameState != nullptr) &&
                                (g_Off.gsPlayerTag > 0 && g_Off.gsPlayerTag < 0x4000) &&
-                               (g_Off.gsObservedTag == g_Off.gsPlayerTag + 4);
+                               (g_Off.gsObservedTag > 0 && g_Off.gsObservedTag < 0x4000 && g_Off.gsObservedTag != g_Off.gsPlayerTag);
     g_Off.contractWinStruct  = (g_Off.winTemplatePtr > 0 && g_Off.winTemplatePtr < 0x1000) &&
                                (g_Off.winGuiPtr > 0 && g_Off.winGuiPtr < 0x1000) &&
                                (g_Off.winIsVisible > 0 && g_Off.winIsVisible < 0x4000) &&
@@ -1171,6 +1599,7 @@ static void EvaluateContracts() {
                                  (g_Off.offIdlerIsPausedVf > 0 && g_Off.offIdlerIsPausedVf < 0x1000 && (g_Off.offIdlerIsPausedVf & 7) == 0) &&
                                  (g_Off.offIdlerSetPausedVf > 0 && g_Off.offIdlerSetPausedVf < 0x1000 && (g_Off.offIdlerSetPausedVf & 7) == 0) &&
                                  (g_Off.offGsSpeed > 0 && g_Off.offGsSpeed < 0x4000);
+    g_Off.contractAudioMute = (g_AudioStrOff[0] > 0 || g_AudioStrOff[1] > 0);
 }
 
 bool InitHoi4Hooks() {
@@ -1191,6 +1620,16 @@ bool InitHoi4Hooks() {
     sig_engine::PeFingerprint peFp{};
     const bool hasFp = sig_engine::ComputePeFingerprint(pe, peFp, false, nullptr);
 
+    // Optional emergency hotfix override JSON (hoi4_observe_overrides.json)
+    sig_engine::OverrideTable ovTable{};
+    std::wstring ovPath;
+    const bool hasOverrides = sig_engine::LoadOverrideTableFromSearchDirs(
+        pe, L"hoi4_observe_overrides.json", g_PluginDir.c_str(),
+        reinterpret_cast<const void*>(&InitHoi4Hooks), true, ovTable, nullptr, &ovPath);
+    if (hasOverrides && !ovTable.Empty()) {
+        Log("[sig_engine] Loaded override table (hash=0x%016llX)", static_cast<unsigned long long>(ovTable.override_hash));
+    }
+
     auto toRva = [&](const void* p) -> uint32_t {
         if (!p) return 0;
         uintptr_t diff = reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(exeBase);
@@ -1200,112 +1639,43 @@ bool InitHoi4Hooks() {
         return (rva > 0 && rva < exeImgSize) ? (exeBase + rva) : nullptr;
     };
 
-    void** mgrVtbl = nullptr;
-    void** isAiVtbl = nullptr;
-    void** vtFocusView = nullptr;
-    void** vtFocusInfo = nullptr;
-    void** vtDecView = nullptr;
-    void** vtCmdSgui = nullptr;
-    void** vtCmdFocus = nullptr;
-    void** vtCmdDec = nullptr;
-    void** vtCmdTDec = nullptr;
-    uint8_t* pMgrUpdate = nullptr;
-    uint8_t* pWinUpdate = nullptr;
-    uint8_t* pWinClick  = nullptr;
-    uint8_t* pPostCmd   = nullptr;
-    uint8_t* pGuiRenderRec = nullptr;
+    std::vector<uint32_t> rvas(kRvaCount, 0u);
+    std::vector<uint32_t> offs(kOffCount, 0u);
 
     sig_engine::DiskCacheConfig cacheCfg{};
     cacheCfg.cache_dir      = g_PluginDir.c_str();
     cacheCfg.file_prefix    = L"hoi4_observe_sigs";
-    cacheCfg.magic          = 0x3850424Fu; // 'OBP8'
+    cacheCfg.magic          = 0x3950424Fu; // 'OBP9'
     cacheCfg.format_version = sig_engine::RvaDiskCache::kFormatVersionV4;
-    const uint64_t tableHash = GetSigTableHash();
+    const uint64_t tableHash = GetSigTableHash() ^ ovTable.override_hash;
 
-    // Try sig_engine V4 anchor-verified disk cache first (<0.2ms startup!)
     bool loadedFromCache = false;
-    std::vector<uint32_t> cachedRvas;
-    std::vector<uint32_t> cachedOffs;
     if (hasFp && sig_engine::RvaDiskCache::LoadWithAnchors(
-            cacheCfg, peFp, pe, tableHash, kRvaCount, kOffCount, 0u, cachedRvas, cachedOffs, nullptr)) {
-        mgrVtbl             = reinterpret_cast<void**>(fromRva(cachedRvas[kRvaMgrVtbl]));
-        pWinUpdate          = fromRva(cachedRvas[kRvaWinUpdate]);
-        pWinClick           = fromRva(cachedRvas[kRvaWinClick]);
-        pPostCmd            = fromRva(cachedRvas[kRvaPostCmd]);
-        pGuiRenderRec       = fromRva(cachedRvas[kRvaGuiRenderRec]);
-        isAiVtbl            = reinterpret_cast<void**>(fromRva(cachedRvas[kRvaIsAiVtbl]));
-        g_InGameIdlerVtbl   = reinterpret_cast<void**>(fromRva(cachedRvas[kRvaInGameIdlerVtbl]));
-        vtFocusView         = reinterpret_cast<void**>(fromRva(cachedRvas[kRvaVtFocusView]));
-        vtFocusInfo         = reinterpret_cast<void**>(fromRva(cachedRvas[kRvaVtFocusInfo]));
-        vtDecView           = reinterpret_cast<void**>(fromRva(cachedRvas[kRvaVtDecView]));
-        vtCmdSgui           = reinterpret_cast<void**>(fromRva(cachedRvas[kRvaVtCmdSgui]));
-        vtCmdFocus          = reinterpret_cast<void**>(fromRva(cachedRvas[kRvaVtCmdFocus]));
-        vtCmdDec            = reinterpret_cast<void**>(fromRva(cachedRvas[kRvaVtCmdDec]));
-        vtCmdTDec           = reinterpret_cast<void**>(fromRva(cachedRvas[kRvaVtCmdTDec]));
-        g_VtUnitsStack      = reinterpret_cast<void**>(fromRva(cachedRvas[kRvaVtUnitsStack]));
-        g_VtUnitsStackGroup = reinterpret_cast<void**>(fromRva(cachedRvas[kRvaVtUnitsStackGroup]));
-        g_VtLandCombat      = reinterpret_cast<void**>(fromRva(cachedRvas[kRvaVtLandCombat]));
-        g_VtNavalCombat     = reinterpret_cast<void**>(fromRva(cachedRvas[kRvaVtNavalCombat]));
-
-        g_pbHumanAI        = fromRva(cachedRvas[kRvaHumanAi]);
-        g_pbShowEvents     = fromRva(cachedRvas[kRvaShowEvents]);
-        g_pbFow            = fromRva(cachedRvas[kRvaFow]);
-        g_pbNoGui          = fromRva(cachedRvas[kRvaNoGui]);
-        g_ppGameState      = reinterpret_cast<void* volatile*>(fromRva(cachedRvas[kRvaGameState]));
-        g_ppInGameIdler    = reinterpret_cast<void* volatile*>(fromRva(cachedRvas[kRvaInGameIdler]));
-        g_ppMapIconManager = reinterpret_cast<void* volatile*>(fromRva(cachedRvas[kRvaMapIconManager]));
-
-        g_FnChangePlayerCtor    = reinterpret_cast<ChangePlayerCtorFn>(fromRva(cachedRvas[kRvaChangePlayerCtor]));
-        g_FnChangePlayerIsValid = reinterpret_cast<ChangePlayerIsValidFn>(fromRva(cachedRvas[kRvaChangePlayerIsValid]));
-        g_FnChangePlayerExec    = reinterpret_cast<ChangePlayerExecFn>(fromRva(cachedRvas[kRvaChangePlayerExec]));
-        g_FnDipGetCasualties    = reinterpret_cast<DipGetTotalCasualtiesFn>(fromRva(cachedRvas[kRvaDipGetCasualties]));
-        g_FnSetGameSpeed        = reinterpret_cast<SetGameSpeedFn>(fromRva(cachedRvas[kRvaSetGameSpeed]));
-        for (int i = 0; i < kNumUnitFloatDefines; ++i) {
-            g_pUnitFloats[i] = reinterpret_cast<float*>(fromRva(cachedRvas[kRvaUnitFloat0 + i]));
-        }
-
-        g_Off.gsPlayerTag          = cachedOffs[kOffGsPlayerTag];
-        g_Off.gsObservedTag        = cachedOffs[kOffGsObservedTag];
-        g_Off.sessCanPostCmd       = cachedOffs[kOffSessCanPostCmd];
-        g_Off.winTemplatePtr       = cachedOffs[kOffWinTemplatePtr];
-        g_Off.winGuiPtr            = cachedOffs[kOffWinGuiPtr];
-        g_Off.winParentPtr         = cachedOffs[kOffWinParentPtr];
-        g_Off.winIsVisible         = cachedOffs[kOffWinIsVisible];
-        g_Off.guiSubObj            = cachedOffs[kOffGuiSubObj];
-        g_Off.guiFlags             = cachedOffs[kOffGuiFlags];
-        g_Off.guiHideVfuncOff      = cachedOffs[kOffGuiHideVfuncOff];
-        g_Off.isAiExpected         = cachedOffs[kOffIsAiExpected];
-        g_Off.idlerRefreshFowVf    = cachedOffs[kOffIdlerRefreshFowVf];
-        g_Off.countryDiplomacy     = cachedOffs[kOffCountryDiplomacy];
-        g_Off.gsCountriesArr       = cachedOffs[kOffGsCountriesArr];
-        g_Off.gsCurrentDate        = cachedOffs[kOffGsCurrentDate];
-        g_Off.offMapIconsContainer = cachedOffs[kOffMapIconsContainer];
-        g_Off.offMapIconBuckets    = cachedOffs[kOffMapIconBuckets];
-        g_Off.mapIconBucketCount   = cachedOffs[kOffMapIconBucketCount];
-        g_Off.offGuiMainRoot       = cachedOffs[kOffGuiMainRoot];
-        g_Off.offNodeScale         = cachedOffs[kOffNodeScale];
-        g_Off.offIdlerIsPausedVf   = cachedOffs[kOffIdlerIsPausedVf];
-        g_Off.offIdlerSetPausedVf  = cachedOffs[kOffIdlerSetPausedVf];
-        g_Off.offGsSpeed           = cachedOffs[kOffGsSpeed];
+            cacheCfg, peFp, pe, tableHash, kRvaCount, kOffCount, 0u, rvas, offs, nullptr)) {
         loadedFromCache = true;
     }
 
     if (!loadedFromCache) {
-        // Build O(1) RTTI & O(log N) Unified Code XREF indices once for fast cold scan!
+        rvas.assign(kRvaCount, 0u);
+        offs.assign(kOffCount, 0u);
         HookEngine::BuildColdScanIndices();
-        if ((mgrVtbl = HookEngine::FindVTableByRtti(hExe, "CScriptedWindowManager", 0)) != nullptr) {
-            pMgrUpdate = reinterpret_cast<uint8_t*>(mgrVtbl[7]);
+
+        void** mgrVtbl = HookEngine::FindVTableByRtti(hExe, "CScriptedWindowManager", 0);
+        rvas[kRvaMgrVtbl] = toRva(mgrVtbl);
+        uint8_t* pWinUpdate = nullptr;
+        if (mgrVtbl) {
+            auto* pMgrUpdate = reinterpret_cast<uint8_t*>(mgrVtbl[7]);
             auto fb = HookEngine::FindFunctionBounds(hExe, pMgrUpdate);
             size_t mgrLen = (fb.start && fb.end > fb.start) ? static_cast<size_t>(fb.end - fb.start) : 0x100;
-
             if (uint8_t* pHideSeq = HookEngine::ScanPatternRange(pMgrUpdate, mgrLen,
                     "48 8B 89 ?? ?? ?? ?? 48 85 C9 74 ?? 48 83 C1 ?? 48 8B 01 FF 90 ?? ?? ?? ??")) {
-                std::memcpy(&g_Off.winGuiPtr, pHideSeq + 3, 4);
-                g_Off.guiSubObj = pHideSeq[15];
-                std::memcpy(&g_Off.guiHideVfuncOff, pHideSeq + 21, 4);
+                std::memcpy(&offs[kOffWinGuiPtr], pHideSeq + 3, 4);
+                offs[kOffGuiSubObj] = pHideSeq[15];
+                std::memcpy(&offs[kOffGuiHideVfuncOff], pHideSeq + 21, 4);
             }
             if (uint8_t* pLoopCall = HookEngine::ScanPatternRange(pMgrUpdate, mgrLen, "48 8B 0C D8 E8 ?? ?? ?? ??")) {
                 pWinUpdate = HookEngine::ResolveRipRelative(pLoopCall + 4, 1, 5);
+                rvas[kRvaWinUpdate] = toRva(pWinUpdate);
             }
         }
 
@@ -1314,34 +1684,34 @@ bool InitHoi4Hooks() {
             if (uint8_t* pMov = HookEngine::ScanPatternRange(pGetName, 0x20, "48 8B 81 ?? ?? ?? ??")) {
                 uint32_t subOff = 0;
                 std::memcpy(&subOff, pMov + 3, 4);
-                g_Off.winTemplatePtr = subOff + 0x28;
+                offs[kOffWinTemplatePtr] = subOff + 0x28;
             }
         }
         if (pWinUpdate) {
             auto fb = HookEngine::FindFunctionBounds(hExe, pWinUpdate);
             size_t winLen = (fb.start && fb.end > fb.start) ? static_cast<size_t>(fb.end - fb.start) : 0x480;
             if (uint8_t* pParentMov = HookEngine::ScanPatternRange(pWinUpdate, 0x100, "48 8B 83 ?? ?? ?? ?? 48 85 C0 74 ?? F6 80")) {
-                std::memcpy(&g_Off.winParentPtr, pParentMov + 3, 4);
+                std::memcpy(&offs[kOffWinParentPtr], pParentMov + 3, 4);
             }
             if (uint8_t* pFlagTest = HookEngine::ScanPatternRange(pWinUpdate, winLen, "F6 82 ?? ?? ?? ?? 04")) {
-                std::memcpy(&g_Off.guiFlags, pFlagTest + 2, 4);
+                std::memcpy(&offs[kOffGuiFlags], pFlagTest + 2, 4);
             }
             if (uint8_t* pVisCmp = HookEngine::ScanPatternRange(pWinUpdate, winLen, "80 BB ?? ?? ?? ?? 00 74 ?? F6 C1 08")) {
-                std::memcpy(&g_Off.winIsVisible, pVisCmp + 2, 4);
+                std::memcpy(&offs[kOffWinIsVisible], pVisCmp + 2, 4);
             }
         }
 
         if (uint8_t* pDropXref = HookEngine::FindStringLeaXref(hExe, "Dropped command: ")) {
             auto fb = HookEngine::FindFunctionBounds(hExe, pDropXref);
             if (fb.start) {
-                pPostCmd = fb.start;
-                size_t headLen = static_cast<size_t>(pDropXref - pPostCmd);
-                if (uint8_t* pCmpCanPost = HookEngine::ScanPatternRange(pPostCmd, headLen,
+                rvas[kRvaPostCmd] = toRva(fb.start);
+                size_t headLen = static_cast<size_t>(pDropXref - fb.start);
+                if (uint8_t* pCmpCanPost = HookEngine::ScanPatternRange(fb.start, headLen,
                         "45 84 C0 0F 85 ?? ?? ?? ?? ?? 38 ?? ?? ?? ?? ?? 0F 85")) {
-                    std::memcpy(&g_Off.sessCanPostCmd, pCmpCanPost + 12, 4);
-                } else if (uint8_t* pCmpAlt = HookEngine::ScanPatternRange(pPostCmd, headLen,
+                    std::memcpy(&offs[kOffSessCanPostCmd], pCmpCanPost + 12, 4);
+                } else if (uint8_t* pCmpAlt = HookEngine::ScanPatternRange(fb.start, headLen,
                         "45 84 C0 0F 85 ?? ?? ?? ?? 38 ?? ?? ?? ?? ?? 0F 85")) {
-                    std::memcpy(&g_Off.sessCanPostCmd, pCmpAlt + 11, 4);
+                    std::memcpy(&offs[kOffSessCanPostCmd], pCmpAlt + 11, 4);
                 }
             }
         }
@@ -1351,71 +1721,65 @@ bool InitHoi4Hooks() {
             uint8_t* scanStart = (fb.start && fb.start < pObsXref) ? fb.start : (pObsXref - 0x40);
             if (uint8_t* pGsCmp = HookEngine::ScanPatternRange(scanStart, static_cast<size_t>(pObsXref - scanStart),
                     "48 8B 05 ?? ?? ?? ?? 83 B8 ?? ?? ?? ?? 00")) {
-                g_ppGameState = reinterpret_cast<void* volatile*>(HookEngine::ResolveRipRelative(pGsCmp, 3, 7));
-                std::memcpy(&g_Off.gsPlayerTag, pGsCmp + 9, 4);
+                rvas[kRvaGameState] = toRva(HookEngine::ResolveRipRelative(pGsCmp, 3, 7));
+                std::memcpy(&offs[kOffGsPlayerTag], pGsCmp + 9, 4);
             }
             if (fb.end > pObsXref) {
                 size_t tailLen = static_cast<size_t>(fb.end - pObsXref);
                 if (uint8_t* pObsPair = HookEngine::ScanPatternRange(pObsXref, tailLen,
                         "8B 81 ?? ?? ?? ?? 85 C0 7F ?? 8B 81 ?? ?? ?? ??")) {
-                    std::memcpy(&g_Off.gsPlayerTag, pObsPair + 2, 4);
-                    std::memcpy(&g_Off.gsObservedTag, pObsPair + 12, 4);
+                    std::memcpy(&offs[kOffGsPlayerTag], pObsPair + 2, 4);
+                    std::memcpy(&offs[kOffGsObservedTag], pObsPair + 12, 4);
                 }
                 if (uint8_t* pMovEvt = HookEngine::ScanPatternRange(pObsXref, tailLen, "C6 05 ?? ?? ?? ?? 00")) {
-                    g_pbShowEvents = HookEngine::ResolveRipRelative(pMovEvt, 2, 7);
+                    rvas[kRvaShowEvents] = toRva(HookEngine::ResolveRipRelative(pMovEvt, 2, 7));
                 }
                 if (uint8_t* pChgSeq = HookEngine::ScanPatternRange(pObsXref, tailLen,
                         "48 8B D0 4C 8D 45 ?? 48 8D 4D ?? E8 ?? ?? ?? ?? ?? 33 D2 48 8D 4D ?? E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 48 8D 4D ?? E8 ?? ?? ?? ??")) {
-                    g_FnChangePlayerCtor    = reinterpret_cast<ChangePlayerCtorFn>(HookEngine::ResolveRipRelative(pChgSeq + 11, 1, 5));
-                    g_FnChangePlayerIsValid = reinterpret_cast<ChangePlayerIsValidFn>(HookEngine::ResolveRipRelative(pChgSeq + 23, 1, 5));
-                    g_FnChangePlayerExec    = reinterpret_cast<ChangePlayerExecFn>(HookEngine::ResolveRipRelative(pChgSeq + 40, 1, 5));
+                    rvas[kRvaChangePlayerCtor]    = toRva(HookEngine::ResolveRipRelative(pChgSeq + 11, 1, 5));
+                    rvas[kRvaChangePlayerIsValid] = toRva(HookEngine::ResolveRipRelative(pChgSeq + 23, 1, 5));
+                    rvas[kRvaChangePlayerExec]    = toRva(HookEngine::ResolveRipRelative(pChgSeq + 40, 1, 5));
                 }
             }
         }
-        g_InGameIdlerVtbl = HookEngine::FindVTableByRtti(hExe, "CInGameIdler", 0);
-        if (!g_pbShowEvents && g_InGameIdlerVtbl) {
-            auto* pShowEvt = reinterpret_cast<uint8_t*>(g_InGameIdlerVtbl[30]);
+
+        void** idlerVtbl = HookEngine::FindVTableByRtti(hExe, "CInGameIdler", 0);
+        rvas[kRvaInGameIdlerVtbl] = toRva(idlerVtbl);
+        if (!rvas[kRvaShowEvents] && idlerVtbl) {
+            auto* pShowEvt = reinterpret_cast<uint8_t*>(idlerVtbl[30]);
             if (uint8_t* pCmpEvt = HookEngine::ScanPatternRange(pShowEvt, 0x40, "80 3D ?? ?? ?? ?? 00")) {
-                g_pbShowEvents = HookEngine::ResolveRipRelative(pCmpEvt, 2, 7);
+                rvas[kRvaShowEvents] = toRva(HookEngine::ResolveRipRelative(pCmpEvt, 2, 7));
             }
         }
 
-        // debug_nogui global flag via "Toggles GUI on/off" -> handler -> sete [g_bNoGui]
         if (uint8_t* pNoGuiStrXref = HookEngine::FindStringLeaXref(hExe, "Toggles GUI on/off")) {
             if (uint8_t* pLeaHandler = HookEngine::ScanPatternRange(pNoGuiStrXref, 0x30, "48 8D 05 ?? ?? ?? ??")) {
                 uint8_t* pHandler = HookEngine::ResolveRipRelative(pLeaHandler, 3, 7);
                 if (uint8_t* pSete = HookEngine::ScanPatternRange(pHandler, 0x50, "0F 94 05 ?? ?? ?? ??")) {
-                    g_pbNoGui = HookEngine::ResolveRipRelative(pSete, 3, 7);
+                    rvas[kRvaNoGui] = toRva(HookEngine::ResolveRipRelative(pSete, 3, 7));
                 }
             }
         }
 
-        // 9 NDefines::NGraphics unit & combat visibility / zoom-distance floats (for Pure Watch Mode)
         static const char* kUnitDefineNames[kNumUnitFloatDefines] = {
-            "UNITS_ICONS_DISTANCE_CUTOFF",
-            "UNITS_DISTANCE_CUTOFF",
-            "UNIT_ARROW_DISTANCE_CUTOFF",
-            "MAP_ICONS_GROUP_CAM_DISTANCE",
-            "MAP_ICONS_STATE_GROUP_CAM_DISTANCE",
-            "MAP_ICONS_STRATEGIC_GROUP_CAM_DISTANCE",
-            "MAP_ICONS_COARSE_COUNTRY_GROUPING_DISTANCE",
-            "LAND_COMBAT_DISTANCE_CUTOFF",
-            "NAVAL_COMBAT_DISTANCE_CUTOFF"
+            "UNITS_ICONS_DISTANCE_CUTOFF", "UNITS_DISTANCE_CUTOFF", "UNIT_ARROW_DISTANCE_CUTOFF",
+            "MAP_ICONS_GROUP_CAM_DISTANCE", "MAP_ICONS_STATE_GROUP_CAM_DISTANCE",
+            "MAP_ICONS_STRATEGIC_GROUP_CAM_DISTANCE", "MAP_ICONS_COARSE_COUNTRY_GROUPING_DISTANCE",
+            "LAND_COMBAT_DISTANCE_CUTOFF", "NAVAL_COMBAT_DISTANCE_CUTOFF"
         };
         for (int i = 0; i < kNumUnitFloatDefines; ++i) {
-            g_pUnitFloats[i] = ResolveGraphicsFloatDefine(hExe, kUnitDefineNames[i]);
+            rvas[kRvaUnitFloat0 + i] = toRva(ResolveGraphicsFloatDefine(hExe, kUnitDefineNames[i]));
         }
 
-        // Live War Casualties & Date (0-RVA via CCasualtiesTrigger::vtable[23] & CWarOverView)
         if (void** casVtbl = HookEngine::FindVTableByRtti(hExe, "CCasualtiesTrigger", 0)) {
             auto* pGetVal = reinterpret_cast<uint8_t*>(casVtbl[23]);
             if (uint8_t* pSeq = HookEngine::ScanPatternRange(pGetVal, 0x30, "E8 ?? ?? ?? ?? 48 8B 88 ?? ?? ?? ?? 48 83 C4 28 E9 ?? ?? ?? ??")) {
                 uint8_t* pGetCountry = HookEngine::ResolveRipRelative(pSeq, 1, 5);
-                std::memcpy(&g_Off.countryDiplomacy, pSeq + 8, 4);
-                g_FnDipGetCasualties = reinterpret_cast<DipGetTotalCasualtiesFn>(HookEngine::ResolveRipRelative(pSeq + 16, 1, 5));
+                std::memcpy(&offs[kOffCountryDiplomacy], pSeq + 8, 4);
+                rvas[kRvaDipGetCasualties] = toRva(HookEngine::ResolveRipRelative(pSeq + 16, 1, 5));
                 if (pGetCountry) {
                     if (uint8_t* pArr = HookEngine::ScanPatternRange(pGetCountry + 0xD0, 0x70, "48 63 C8 48 8B 87 ?? ?? ?? ?? 48 8B 04 C8")) {
-                        std::memcpy(&g_Off.gsCountriesArr, pArr + 6, 4);
+                        std::memcpy(&offs[kOffGsCountriesArr], pArr + 6, 4);
                     }
                 }
             }
@@ -1423,64 +1787,101 @@ bool InitHoi4Hooks() {
         if (void** warVtbl = HookEngine::FindVTableByRtti(hExe, "CWarOverView", 0)) {
             auto* pBase = reinterpret_cast<uint8_t*>(warVtbl[0]);
             if (uint8_t* pDate = HookEngine::ScanPatternRange(pBase, 0x1000, "48 8B 05 ?? ?? ?? ?? 8B 88 ?? ?? ?? ?? 89 4C 24")) {
-                std::memcpy(&g_Off.gsCurrentDate, pDate + 9, 4);
+                std::memcpy(&offs[kOffGsCurrentDate], pDate + 9, 4);
             }
         }
 
-        g_pbHumanAI = ResolveFlagNearString(hExe, "Human AI is now ON", "88 05 ?? ?? ?? ??", 2, 6, true, 0x30);
+        rvas[kRvaHumanAi] = toRva((const void*)ResolveFlagNearString(hExe, "Human AI is now ON", "88 05 ?? ?? ?? ??", 2, 6, true, 0x30));
 
         if (uint8_t* pFowXref = HookEngine::FindStringLeaXref(hExe, "Fog of War is now ON.")) {
-            if (uint8_t* pMovFow = HookEngine::ScanPatternRange(pFowXref - 0x30, 0x30, "88 05 ?? ?? ?? ??")) {
-                g_pbFow = HookEngine::ResolveRipRelative(pMovFow, 2, 6);
+            auto text = HookEngine::GetTextSection(hExe);
+            uint8_t* scanBeg = (pFowXref > text.base + 0x30) ? (pFowXref - 0x30) : text.base;
+            if (uint8_t* pMovFow = HookEngine::ScanPatternRange(scanBeg, 0x30, "88 05 ?? ?? ?? ??")) {
+                rvas[kRvaFow] = toRva(HookEngine::ResolveRipRelative(pMovFow, 2, 6));
             }
             if (uint8_t* pRefresh = HookEngine::ScanPatternRange(pFowXref, 0x40, "48 8B 0D ?? ?? ?? ?? 48 8B 01 FF 90 ?? ?? ?? ??")) {
-                g_ppInGameIdler = reinterpret_cast<void* volatile*>(HookEngine::ResolveRipRelative(pRefresh, 3, 7));
-                std::memcpy(&g_Off.idlerRefreshFowVf, pRefresh + 12, 4);
+                rvas[kRvaInGameIdler] = toRva(HookEngine::ResolveRipRelative(pRefresh, 3, 7));
+                std::memcpy(&offs[kOffIdlerRefreshFowVf], pRefresh + 12, 4);
             }
         }
 
-        if ((isAiVtbl = HookEngine::FindVTableByRtti(hExe, "CIsAITrigger", 0)) != nullptr) {
+        if (void** isAiVtbl = HookEngine::FindVTableByRtti(hExe, "CIsAITrigger", 0)) {
+            rvas[kRvaIsAiVtbl] = toRva(isAiVtbl);
             auto* pEval = reinterpret_cast<uint8_t*>(isAiVtbl[22]);
             auto fbEval = HookEngine::FindFunctionBounds(hExe, pEval);
             size_t evalLen = (fbEval.start && fbEval.end > fbEval.start)
                 ? std::max<size_t>(static_cast<size_t>(fbEval.end - fbEval.start), 0x1A0) : 0x1A0;
             if (uint8_t* pExp = HookEngine::ScanPatternRange(pEval, evalLen, "0F B6 47 ?? 33 C9 3B C8 0F 94 C0")) {
-                g_Off.isAiExpected = pExp[3];
+                offs[kOffIsAiExpected] = pExp[3];
             }
         }
 
         if (uint8_t* pRClickXref = HookEngine::FindStringLeaXref(hExe, "_right_click")) {
             if (uint8_t* pCall = HookEngine::ScanPatternRange(pRClickXref, 0x60, "48 8B CF E8 ?? ?? ?? ??")) {
-                pWinClick = HookEngine::ResolveRipRelative(pCall + 3, 1, 5);
+                rvas[kRvaWinClick] = toRva(HookEngine::ResolveRipRelative(pCall + 3, 1, 5));
             }
         }
 
-        vtFocusView = HookEngine::FindVTableByRtti(hExe, "CNationalFocusView", 0);
-        vtFocusInfo = HookEngine::FindVTableByRtti(hExe, "CNationalFocusInfoWindow", 0x18);
-        vtDecView   = HookEngine::FindVTableByRtti(hExe, "CCountryDecisionView", 0);
-        vtCmdSgui   = HookEngine::FindVTableByRtti(hExe, "CExecuteScriptedWindowEffect", 0);
-        vtCmdFocus  = HookEngine::FindVTableByRtti(hExe, "CSetNationalFocusCommand", 0);
-        vtCmdDec    = HookEngine::FindVTableByRtti(hExe, "CSelectDecisionCommand", 0);
-        vtCmdTDec   = HookEngine::FindVTableByRtti(hExe, "CSelectTargetedDecisionCommand", 0);
+        // Views & Commands RTTI (O(1) hash lookups in RttiIndex!)
+        rvas[kRvaVtFocusView]        = toRva(HookEngine::FindVTableByRtti(hExe, "CNationalFocusView", 0));
+        rvas[kRvaVtFocusInfo]        = toRva(HookEngine::FindVTableByRtti(hExe, "CNationalFocusInfoWindow", 0x18));
+        rvas[kRvaVtDecView]          = toRva(HookEngine::FindVTableByRtti(hExe, "CCountryDecisionView", 0));
+        rvas[kRvaVtDipView]          = toRva(HookEngine::FindVTableByRtti(hExe, "CCountryDiplomacyView", 0));
+        rvas[kRvaVtTechView]         = toRva(HookEngine::FindVTableByRtti(hExe, "CCountryTechnologyView", 0));
+        rvas[kRvaVtPolView]          = toRva(HookEngine::FindVTableByRtti(hExe, "CCountryPoliticsView", 0));
+        rvas[kRvaVtEventWin]         = toRva(HookEngine::FindVTableByRtti(hExe, "CEventWindow", 0));
+        rvas[kRvaVtScriptedDipPopup] = toRva(HookEngine::FindVTableByRtti(hExe, "CScriptedDiplomaticActionSendPopup", 0));
 
-        // 0-RVA MapIconManager & Unit Counter Box Scaling + Map-Only Pure Watch Mode
-        g_VtUnitsStack      = HookEngine::FindVTableByRtti(hExe, "CUnitsStackMapIcon", 0);
-        g_VtUnitsStackGroup = HookEngine::FindVTableByRtti(hExe, "CUnitsStackMapIconGroup", 0);
-        g_VtLandCombat      = HookEngine::FindVTableByRtti(hExe, "CLandCombatMapIcon", 0);
-        g_VtNavalCombat     = HookEngine::FindVTableByRtti(hExe, "CNavalCombatMapIcon", 0);
+        rvas[kRvaVtCmdSgui]        = toRva(HookEngine::FindVTableByRtti(hExe, "CExecuteScriptedWindowEffect", 0));
+        rvas[kRvaVtCmdFocus]       = toRva(HookEngine::FindVTableByRtti(hExe, "CSetNationalFocusCommand", 0));
+        rvas[kRvaVtCmdBypassFocus] = toRva(HookEngine::FindVTableByRtti(hExe, "CBypassNationalFocusCommand", 0));
+        rvas[kRvaVtCmdContFocus]   = toRva(HookEngine::FindVTableByRtti(hExe, "CSetContinuousFocusCommand", 0));
+        rvas[kRvaVtCmdDec]         = toRva(HookEngine::FindVTableByRtti(hExe, "CSelectDecisionCommand", 0));
+        rvas[kRvaVtCmdTDec]        = toRva(HookEngine::FindVTableByRtti(hExe, "CSelectTargetedDecisionCommand", 0));
+        rvas[kRvaVtCmdEventOpt]    = toRva(HookEngine::FindVTableByRtti(hExe, "CSelectEventOptionCommand", 0));
+        rvas[kRvaVtCmdDipAct]      = toRva(HookEngine::FindVTableByRtti(hExe, "CDiplomaticActionCommand", 0));
+        rvas[kRvaVtCmdResearch]    = toRva(HookEngine::FindVTableByRtti(hExe, "CSetResearchCommand", 0));
+        rvas[kRvaVtCmdUnlockRes]   = toRva(HookEngine::FindVTableByRtti(hExe, "CUnlockResearchCommand", 0));
+        rvas[kRvaVtCmdXorRes]      = toRva(HookEngine::FindVTableByRtti(hExe, "CSetXORResearchCommand", 0));
+        rvas[kRvaVtCmdAddIdea]     = toRva(HookEngine::FindVTableByRtti(hExe, "CAddIdeaCommand", 0));
+        rvas[kRvaVtCmdAddAdv]      = toRva(HookEngine::FindVTableByRtti(hExe, "CAddAdvisorCommand", 0));
+        rvas[kRvaVtCmdRepIdea]     = toRva(HookEngine::FindVTableByRtti(hExe, "CReplaceIdeaCommand", 0));
+        rvas[kRvaVtCmdRepAdv]      = toRva(HookEngine::FindVTableByRtti(hExe, "CReplaceAdvisorCommand", 0));
+        rvas[kRvaVtCmdRemIdea]     = toRva(HookEngine::FindVTableByRtti(hExe, "CRemoveIdeaCommand", 0));
+        rvas[kRvaVtCmdRemAdv]      = toRva(HookEngine::FindVTableByRtti(hExe, "CRemoveAdvisorCommand", 0));
+
+        // Audio Effects (Super Event Mute)
+        void** vtSong   = HookEngine::FindVTableByRtti(hExe, "CPlaySongEffect", 0);
+        void** vtSnd    = HookEngine::FindVTableByRtti(hExe, "CSoundEffect", 0);
+        void** vtScSong = HookEngine::FindVTableByRtti(hExe, "CScopedPlaySongEffect", 0);
+        void** vtScSnd  = HookEngine::FindVTableByRtti(hExe, "CScopedSoundEffect", 0);
+        rvas[kRvaVtPlaySong]       = toRva(vtSong);
+        rvas[kRvaVtSoundEff]       = toRva(vtSnd);
+        rvas[kRvaVtScopedPlaySong] = toRva(vtScSong);
+        rvas[kRvaVtScopedSoundEff] = toRva(vtScSnd);
+        if (vtSong)   offs[kOffAudioSongStr]        = ExtractAudioEffectStringOffset(reinterpret_cast<uint8_t*>(vtSong[13]));
+        if (vtSnd)    offs[kOffAudioSoundStr]       = ExtractAudioEffectStringOffset(reinterpret_cast<uint8_t*>(vtSnd[13]));
+        if (vtScSong) offs[kOffAudioScopedSongStr]  = offs[kOffAudioSongStr];
+        if (vtScSnd)  offs[kOffAudioScopedSoundStr] = offs[kOffAudioSoundStr];
+
+        // Map Icons & Unit Counter Scaling
+        rvas[kRvaVtUnitsStack]      = toRva(HookEngine::FindVTableByRtti(hExe, "CUnitsStackMapIcon", 0));
+        rvas[kRvaVtUnitsStackGroup] = toRva(HookEngine::FindVTableByRtti(hExe, "CUnitsStackMapIconGroup", 0));
+        rvas[kRvaVtLandCombat]      = toRva(HookEngine::FindVTableByRtti(hExe, "CLandCombatMapIcon", 0));
+        rvas[kRvaVtNavalCombat]     = toRva(HookEngine::FindVTableByRtti(hExe, "CNavalCombatMapIcon", 0));
 
         if (void** vtMapMgr = HookEngine::FindVTableByRtti(hExe, "CMapIconManagerImpl", 0)) {
             auto* pFn4 = reinterpret_cast<uint8_t*>(vtMapMgr[4]);
             if (uint8_t* pCallInit = HookEngine::ScanPatternRange(pFn4, 0x40, "E8 ?? ?? ?? ??")) {
                 uint8_t* pInit = HookEngine::ResolveRipRelative(pCallInit, 1, 5);
                 if (uint8_t* pStoreCont = HookEngine::ScanPatternRange(pInit, 0x90, "FF D6 48 89 83 ?? ?? ?? ??")) {
-                    std::memcpy(&g_Off.offMapIconsContainer, pStoreCont + 5, 4);
+                    std::memcpy(&offs[kOffMapIconsContainer], pStoreCont + 5, 4);
                 }
             }
             auto* pFn5 = reinterpret_cast<uint8_t*>(vtMapMgr[5]);
             if (uint8_t* pBucketsSeq = HookEngine::ScanPatternRange(pFn5, 0x60, "41 BC ?? ?? ?? ?? 48 8D B5 ?? ?? ?? ??")) {
-                std::memcpy(&g_Off.mapIconBucketCount, pBucketsSeq + 2, 4);
-                std::memcpy(&g_Off.offMapIconBuckets, pBucketsSeq + 9, 4);
+                std::memcpy(&offs[kOffMapIconBucketCount], pBucketsSeq + 2, 4);
+                std::memcpy(&offs[kOffMapIconBuckets], pBucketsSeq + 9, 4);
             }
         }
         if (uint8_t* pMapContStrXref = HookEngine::FindStringLeaXref(hExe, "mapicons_container")) {
@@ -1491,7 +1892,7 @@ bool InitHoi4Hooks() {
                     uint8_t* callSite = fromRva(callRva);
                     if (callSite) {
                         if (uint8_t* pMov = HookEngine::ScanPatternRange(callSite + 5, 16, "48 89 05 ?? ?? ?? ??")) {
-                            g_ppMapIconManager = reinterpret_cast<void* volatile*>(HookEngine::ResolveRipRelative(pMov, 3, 7));
+                            rvas[kRvaMapIconManager] = toRva(HookEngine::ResolveRipRelative(pMov, 3, 7));
                             return false;
                         }
                     }
@@ -1500,11 +1901,9 @@ bool InitHoi4Hooks() {
             }
         }
 
-        // 0-RVA CGui::Render -> CGui::RenderRecursive -> CGuiNode::PrepareRender scale offset
-        if (g_pbNoGui) {
+        if (rvas[kRvaNoGui]) {
             uint8_t* pGuiRender = nullptr;
-            uint32_t noGuiRva = toRva((const void*)g_pbNoGui);
-            sig_engine::ForEachDataXrefTo(pe, noGuiRva, [&](uint32_t insnRva, uint8_t) -> bool {
+            sig_engine::ForEachDataXrefTo(pe, rvas[kRvaNoGui], [&](uint32_t insnRva, uint8_t) -> bool {
                 uint8_t* hit = fromRva(insnRva);
                 if (hit && HookEngine::ScanPatternRange(hit, 24,
                         "80 3D ?? ?? ?? ?? 00 75 ?? 33 D2 48 8B 8E ?? ?? ?? ?? E8 ?? ?? ?? ??") == hit) {
@@ -1515,33 +1914,32 @@ bool InitHoi4Hooks() {
             });
             if (pGuiRender) {
                 if (uint8_t* pRootLea = HookEngine::ScanPatternRange(pGuiRender, 0xB0, "4C 8D 86 ?? ?? ?? ??")) {
-                    std::memcpy(&g_Off.offGuiMainRoot, pRootLea + 3, 4);
+                    std::memcpy(&offs[kOffGuiMainRoot], pRootLea + 3, 4);
                     if (uint8_t* pCallRec = HookEngine::ScanPatternRange(pRootLea, 0x60, "48 8B CE 48 89 5C 24 20 E8 ?? ?? ?? ??")) {
-                        pGuiRenderRec = HookEngine::ResolveRipRelative(pCallRec + 8, 1, 5);
+                        rvas[kRvaGuiRenderRec] = toRva(HookEngine::ResolveRipRelative(pCallRec + 8, 1, 5));
                     }
                 }
             }
-            if (pGuiRenderRec) {
+            if (uint8_t* pGuiRenderRec = fromRva(rvas[kRvaGuiRenderRec])) {
                 if (uint8_t* pPrepCall = HookEngine::ScanPatternRange(pGuiRenderRec, 0x100,
                         "88 64 24 28 48 89 44 24 20 E8 ?? ?? ?? ??")) {
                     uint8_t* pPrep = HookEngine::ResolveRipRelative(pPrepCall + 9, 1, 5);
                     if (pPrep) {
                         if (uint8_t* pScl = HookEngine::ScanPatternRange(pPrep, 0xB0, "F3 0F 10 89 ?? ?? ?? ??")) {
-                            std::memcpy(&g_Off.offNodeScale, pScl + 4, 4);
+                            std::memcpy(&offs[kOffNodeScale], pScl + 4, 4);
                         }
                     }
                 }
             }
         }
 
-        // 0-RVA Pause & 1-5 Speed Controls via CPauseGame & CSetGameSpeedCommand
         if (void** vtPause = HookEngine::FindVTableByRtti(hExe, "CPauseGame", 0)) {
             auto* pExec = reinterpret_cast<uint8_t*>(vtPause[10]);
             if (uint8_t* pIsP = HookEngine::ScanPatternRange(pExec, 0x50, "FF 90 ?? ?? ?? ??")) {
-                std::memcpy(&g_Off.offIdlerIsPausedVf, pIsP + 2, 4);
+                std::memcpy(&offs[kOffIdlerIsPausedVf], pIsP + 2, 4);
             }
             if (uint8_t* pSetP = HookEngine::ScanPatternRange(pExec, 0x50, "FF A0 ?? ?? ?? ??")) {
-                std::memcpy(&g_Off.offIdlerSetPausedVf, pSetP + 2, 4);
+                std::memcpy(&offs[kOffIdlerSetPausedVf], pSetP + 2, 4);
             }
         }
         if (void** vtSpd = HookEngine::FindVTableByRtti(hExe, "CSetGameSpeedCommand", 0)) {
@@ -1550,191 +1948,323 @@ bool InitHoi4Hooks() {
                     "8B 57 ?? 48 8B 0D ?? ?? ?? ?? 48 83 C4 30 5F E9 ?? ?? ?? ??")) {
                 uint8_t* pSetSpd = HookEngine::ResolveRipRelative(pTail + 15, 1, 5);
                 if (pSetSpd) {
-                    g_FnSetGameSpeed = reinterpret_cast<SetGameSpeedFn>(pSetSpd);
+                    rvas[kRvaSetGameSpeed] = toRva(pSetSpd);
                     if (uint8_t* pMovSpd = HookEngine::ScanPatternRange(pSetSpd, 0x30, "89 91 ?? ?? ?? ??")) {
-                        std::memcpy(&g_Off.offGsSpeed, pMovSpd + 2, 4);
+                        std::memcpy(&offs[kOffGsSpeed], pMovSpd + 2, 4);
                     }
                 }
             }
         }
 
-        if (hasFp) {
-            std::vector<uint32_t> rvas(kRvaCount, 0u);
-            rvas[kRvaMgrVtbl]             = toRva(mgrVtbl);
-            rvas[kRvaWinUpdate]           = toRva(pWinUpdate);
-            rvas[kRvaWinClick]            = toRva(pWinClick);
-            rvas[kRvaPostCmd]             = toRva(pPostCmd);
-            rvas[kRvaGuiRenderRec]        = toRva(pGuiRenderRec);
-            rvas[kRvaIsAiVtbl]            = toRva(isAiVtbl);
-            rvas[kRvaInGameIdlerVtbl]     = toRva(g_InGameIdlerVtbl);
-            rvas[kRvaVtFocusView]         = toRva(vtFocusView);
-            rvas[kRvaVtFocusInfo]         = toRva(vtFocusInfo);
-            rvas[kRvaVtDecView]           = toRva(vtDecView);
-            rvas[kRvaVtCmdSgui]           = toRva(vtCmdSgui);
-            rvas[kRvaVtCmdFocus]          = toRva(vtCmdFocus);
-            rvas[kRvaVtCmdDec]            = toRva(vtCmdDec);
-            rvas[kRvaVtCmdTDec]           = toRva(vtCmdTDec);
-            rvas[kRvaVtUnitsStack]        = toRva(g_VtUnitsStack);
-            rvas[kRvaVtUnitsStackGroup]   = toRva(g_VtUnitsStackGroup);
-            rvas[kRvaVtLandCombat]        = toRva(g_VtLandCombat);
-            rvas[kRvaVtNavalCombat]       = toRva(g_VtNavalCombat);
-            rvas[kRvaHumanAi]             = toRva((const void*)g_pbHumanAI);
-            rvas[kRvaShowEvents]          = toRva((const void*)g_pbShowEvents);
-            rvas[kRvaFow]                 = toRva((const void*)g_pbFow);
-            rvas[kRvaNoGui]               = toRva((const void*)g_pbNoGui);
-            rvas[kRvaGameState]           = toRva((const void*)g_ppGameState);
-            rvas[kRvaInGameIdler]         = toRva((const void*)g_ppInGameIdler);
-            rvas[kRvaMapIconManager]      = toRva((const void*)g_ppMapIconManager);
-            rvas[kRvaChangePlayerCtor]    = toRva((const void*)g_FnChangePlayerCtor);
-            rvas[kRvaChangePlayerIsValid] = toRva((const void*)g_FnChangePlayerIsValid);
-            rvas[kRvaChangePlayerExec]    = toRva((const void*)g_FnChangePlayerExec);
-            rvas[kRvaDipGetCasualties]    = toRva((const void*)g_FnDipGetCasualties);
-            rvas[kRvaSetGameSpeed]        = toRva((const void*)g_FnSetGameSpeed);
-            for (int i = 0; i < kNumUnitFloatDefines; ++i) {
-                rvas[kRvaUnitFloat0 + i] = toRva(g_pUnitFloats[i]);
-            }
-
-            std::vector<uint32_t> offs(kOffCount, 0u);
-            offs[kOffGsPlayerTag]        = g_Off.gsPlayerTag;
-            offs[kOffGsObservedTag]      = g_Off.gsObservedTag;
-            offs[kOffSessCanPostCmd]     = g_Off.sessCanPostCmd;
-            offs[kOffWinTemplatePtr]     = g_Off.winTemplatePtr;
-            offs[kOffWinGuiPtr]          = g_Off.winGuiPtr;
-            offs[kOffWinParentPtr]       = g_Off.winParentPtr;
-            offs[kOffWinIsVisible]       = g_Off.winIsVisible;
-            offs[kOffGuiSubObj]          = g_Off.guiSubObj;
-            offs[kOffGuiFlags]           = g_Off.guiFlags;
-            offs[kOffGuiHideVfuncOff]    = g_Off.guiHideVfuncOff;
-            offs[kOffIsAiExpected]       = g_Off.isAiExpected;
-            offs[kOffIdlerRefreshFowVf]  = g_Off.idlerRefreshFowVf;
-            offs[kOffCountryDiplomacy]   = g_Off.countryDiplomacy;
-            offs[kOffGsCountriesArr]     = g_Off.gsCountriesArr;
-            offs[kOffGsCurrentDate]      = g_Off.gsCurrentDate;
-            offs[kOffMapIconsContainer]  = g_Off.offMapIconsContainer;
-            offs[kOffMapIconBuckets]     = g_Off.offMapIconBuckets;
-            offs[kOffMapIconBucketCount] = g_Off.mapIconBucketCount;
-            offs[kOffGuiMainRoot]        = g_Off.offGuiMainRoot;
-            offs[kOffNodeScale]          = g_Off.offNodeScale;
-            offs[kOffIdlerIsPausedVf]    = g_Off.offIdlerIsPausedVf;
-            offs[kOffIdlerSetPausedVf]   = g_Off.offIdlerSetPausedVf;
-            offs[kOffGsSpeed]            = g_Off.offGsSpeed;
-
-            std::vector<sig_engine::CacheAnchorCheck> anchors;
-            TryAppendByteAnchor(pe, rvas[kRvaWinUpdate], anchors);
-            TryAppendByteAnchor(pe, rvas[kRvaWinClick], anchors);
-            TryAppendByteAnchor(pe, rvas[kRvaPostCmd], anchors);
-            TryAppendByteAnchor(pe, rvas[kRvaChangePlayerCtor], anchors);
-            TryAppendByteAnchor(pe, rvas[kRvaDipGetCasualties], anchors);
-            TryAppendByteAnchor(pe, rvas[kRvaSetGameSpeed], anchors);
-
-            if (!anchors.empty()) {
-                sig_engine::RvaDiskCache::SaveWithAnchors(
-                    cacheCfg, peFp, tableHash, rvas, offs, nullptr, 0u, anchors);
-            }
-        }
-
-        // Release cold-scan RTTI/XREF indices immediately so zero extra RAM lingers at runtime
         HookEngine::ReleaseColdScanIndices();
     }
 
+    // Apply optional JSON hotfix overrides (zero-recompile patch resilience!)
+    if (!ovTable.Empty()) {
+        auto ovSym = [&](const char* name, CacheRvaSlot slot) {
+            uint32_t v = 0; if (ovTable.LookupSym(name, v)) rvas[slot] = v;
+        };
+        auto ovOff = [&](const char* name, CacheOffSlot slot) {
+            uint32_t v = 0; if (ovTable.LookupOff(name, v)) offs[slot] = v;
+        };
+        ovSym("CScriptedWindow::Update", kRvaWinUpdate);
+        ovSym("CScriptedWindow::OnButtonClick", kRvaWinClick);
+        ovSym("CSession::PostCommand", kRvaPostCmd);
+        ovSym("CGui::RenderRecursive", kRvaGuiRenderRec);
+        ovOff("gsPlayerTag", kOffGsPlayerTag);
+        ovOff("gsObservedTag", kOffGsObservedTag);
+        ovOff("sessCanPostCmd", kOffSessCanPostCmd);
+        ovOff("winTemplatePtr", kOffWinTemplatePtr);
+        ovOff("winGuiPtr", kOffWinGuiPtr);
+        ovOff("winParentPtr", kOffWinParentPtr);
+        ovOff("offNodeScale", kOffNodeScale);
+    }
+
+    // Unpack RVAs & offsets into runtime globals
+    void** mgrVtbl     = reinterpret_cast<void**>(fromRva(rvas[kRvaMgrVtbl]));
+    uint8_t* pWinUpdate    = fromRva(rvas[kRvaWinUpdate]);
+    uint8_t* pWinClick     = fromRva(rvas[kRvaWinClick]);
+    uint8_t* pPostCmd      = fromRva(rvas[kRvaPostCmd]);
+    uint8_t* pGuiRenderRec = fromRva(rvas[kRvaGuiRenderRec]);
+    void** isAiVtbl    = reinterpret_cast<void**>(fromRva(rvas[kRvaIsAiVtbl]));
+    g_InGameIdlerVtbl   = reinterpret_cast<void**>(fromRva(rvas[kRvaInGameIdlerVtbl]));
+    g_VtUnitsStack      = reinterpret_cast<void**>(fromRva(rvas[kRvaVtUnitsStack]));
+    g_VtUnitsStackGroup = reinterpret_cast<void**>(fromRva(rvas[kRvaVtUnitsStackGroup]));
+    g_VtLandCombat      = reinterpret_cast<void**>(fromRva(rvas[kRvaVtLandCombat]));
+    g_VtNavalCombat     = reinterpret_cast<void**>(fromRva(rvas[kRvaVtNavalCombat]));
+
+    g_pbHumanAI        = fromRva(rvas[kRvaHumanAi]);
+    g_pbShowEvents     = fromRva(rvas[kRvaShowEvents]);
+    g_pbFow            = fromRva(rvas[kRvaFow]);
+    g_pbNoGui          = fromRva(rvas[kRvaNoGui]);
+    g_ppGameState      = reinterpret_cast<void* volatile*>(fromRva(rvas[kRvaGameState]));
+    g_ppInGameIdler    = reinterpret_cast<void* volatile*>(fromRva(rvas[kRvaInGameIdler]));
+    g_ppMapIconManager = reinterpret_cast<void* volatile*>(fromRva(rvas[kRvaMapIconManager]));
+
+    g_FnChangePlayerCtor    = reinterpret_cast<ChangePlayerCtorFn>(fromRva(rvas[kRvaChangePlayerCtor]));
+    g_FnChangePlayerIsValid = reinterpret_cast<ChangePlayerIsValidFn>(fromRva(rvas[kRvaChangePlayerIsValid]));
+    g_FnChangePlayerExec    = reinterpret_cast<ChangePlayerExecFn>(fromRva(rvas[kRvaChangePlayerExec]));
+    g_FnDipGetCasualties    = reinterpret_cast<DipGetTotalCasualtiesFn>(fromRva(rvas[kRvaDipGetCasualties]));
+    g_FnSetGameSpeed        = reinterpret_cast<SetGameSpeedFn>(fromRva(rvas[kRvaSetGameSpeed]));
+    for (int i = 0; i < kNumUnitFloatDefines; ++i) {
+        g_pUnitFloats[i] = reinterpret_cast<float*>(fromRva(rvas[kRvaUnitFloat0 + i]));
+    }
+
+    g_Off.gsPlayerTag          = offs[kOffGsPlayerTag];
+    g_Off.gsObservedTag        = offs[kOffGsObservedTag];
+    g_Off.sessCanPostCmd       = offs[kOffSessCanPostCmd];
+    g_Off.winTemplatePtr       = offs[kOffWinTemplatePtr];
+    g_Off.winGuiPtr            = offs[kOffWinGuiPtr];
+    g_Off.winParentPtr         = offs[kOffWinParentPtr];
+    g_Off.winIsVisible         = offs[kOffWinIsVisible];
+    g_Off.guiSubObj            = offs[kOffGuiSubObj];
+    g_Off.guiFlags             = offs[kOffGuiFlags];
+    g_Off.guiHideVfuncOff      = offs[kOffGuiHideVfuncOff];
+    g_Off.isAiExpected         = offs[kOffIsAiExpected];
+    g_Off.idlerRefreshFowVf    = offs[kOffIdlerRefreshFowVf];
+    g_Off.countryDiplomacy     = offs[kOffCountryDiplomacy];
+    g_Off.gsCountriesArr       = offs[kOffGsCountriesArr];
+    g_Off.gsCurrentDate        = offs[kOffGsCurrentDate];
+    g_Off.offMapIconsContainer = offs[kOffMapIconsContainer];
+    g_Off.offMapIconBuckets    = offs[kOffMapIconBuckets];
+    g_Off.mapIconBucketCount   = offs[kOffMapIconBucketCount];
+    g_Off.offGuiMainRoot       = offs[kOffGuiMainRoot];
+    g_Off.offNodeScale         = offs[kOffNodeScale];
+    g_Off.offIdlerIsPausedVf   = offs[kOffIdlerIsPausedVf];
+    g_Off.offIdlerSetPausedVf  = offs[kOffIdlerSetPausedVf];
+    g_Off.offGsSpeed           = offs[kOffGsSpeed];
+    g_AudioStrOff[0]           = offs[kOffAudioSongStr];
+    g_AudioStrOff[1]           = offs[kOffAudioSoundStr];
+    g_AudioStrOff[2]           = offs[kOffAudioScopedSongStr];
+    g_AudioStrOff[3]           = offs[kOffAudioScopedSoundStr];
+
     EvaluateContracts();
+
+    // Verify normalized BodyContracts (struct-displacement hashes) and auto-sleep any drifted subsystem!
+    {
+        uint32_t rvaMgrUpdate = (mgrVtbl && mgrVtbl[7]) ? toRva(mgrVtbl[7]) : 0u;
+        uint32_t rvaIsAiEval  = (isAiVtbl && isAiVtbl[22]) ? toRva(isAiVtbl[22]) : 0u;
+        enum BodyBind : uint32_t {
+            kBindWinUpdate = 1, kBindPostCmd = 2, kBindIsAi = 3, kBindGuiRec = 4, kBindObsSw = 5, kBindWarStats = 6
+        };
+        auto resolveBindRva = [&](uint32_t bind) -> uint32_t {
+            switch (bind) {
+                case kBindWinUpdate: return rvas[kRvaWinUpdate];
+                case kBindPostCmd:   return rvas[kRvaPostCmd];
+                case kBindIsAi:      return rvaIsAiEval;
+                case kBindGuiRec:    return rvas[kRvaGuiRenderRec];
+                case kBindObsSw:     return rvas[kRvaChangePlayerExec];
+                case kBindWarStats:  return rvas[kRvaDipGetCasualties];
+                default:             return rvaMgrUpdate;
+            }
+        };
+        std::vector<sig_engine::BodyContractTarget> bcTargets;
+        std::vector<uint32_t> bcBinds;
+#define X(name, bind, dh1, dh2, bh1, bh2) \
+        { sig_engine::BodyContractTarget t{}; t.entry = { name, 0, dh1, dh2, bh1, bh2 }; \
+          t.rva = resolveBindRva(bind); \
+          bool isPreHooked = false; \
+          if (t.rva != 0u) { \
+              auto oi = eng::compat::InspectTargetOwnership(pe.base + t.rva, pe.base); \
+              isPreHooked = (oi.kind == eng::compat::OwnerKind::ForeignModule || oi.kind == eng::compat::OwnerKind::ForeignAnonymous); \
+          } \
+          t.enabled = (t.rva != 0u && !isPreHooked); \
+          bcTargets.push_back(t); bcBinds.push_back(bind); }
+        OBSPLUS_BODY_CONTRACT_SLOTS(X)
+#undef X
+        if (!bcTargets.empty()) {
+            char sleptNames[256] = {};
+            size_t sleptPos = 0;
+            auto bcRes = sig_engine::VerifyAndAutoSleepContracts(
+                pe, bcTargets.data(), bcTargets.size(),
+                sig_engine::BodyContractMode::kStructDispSafe,
+                [&](size_t idx, const sig_engine::BodyContract& spec, const sig_engine::BodyContractDigest&) {
+                    sig_engine::AppendSleptContractName(sleptNames, sizeof(sleptNames), sleptPos, spec.name);
+                    switch (bcBinds[idx]) {
+                        case kBindWinUpdate: g_Off.contractWinStruct = false; break;
+                        case kBindPostCmd:   g_Off.contractPostCmd = false; break;
+                        case kBindIsAi:      g_Off.contractIsAi = false; break;
+                        case kBindGuiRec:    g_Off.contractMapIconScale = false; break;
+                        case kBindObsSw:     g_Off.contractObserveSwitch = false; break;
+                        case kBindWarStats:  g_Off.contractWarStats = false; break;
+                    }
+                });
+            Log("[BodyContract] %u/%u verified, %u slept (%s)",
+                bcRes.verified, bcRes.checked, bcRes.slept, sleptPos ? sleptNames : "none");
+        }
+    }
+
+    // Apply optional override-table force-disable subsystem switches
+    if (ovTable.IsSubsystemForceDisabled("map_icon_scale")) g_Off.contractMapIconScale = false;
+    if (ovTable.IsSubsystemForceDisabled("audio_mute"))     g_Off.contractAudioMute = false;
+    if (ovTable.IsSubsystemForceDisabled("war_stats"))      g_Off.contractWarStats = false;
+    if (ovTable.IsSubsystemForceDisabled("observe_switch")) g_Off.contractObserveSwitch = false;
+
+    // Only persist V4 cache when core contracts succeeded (prevents partial-scan cache poisoning!)
+    if (!loadedFromCache && hasFp && g_Off.contractGameState && g_Off.contractWinStruct && g_Off.contractPostCmd) {
+        std::vector<sig_engine::CacheAnchorCheck> anchors;
+        TryAppendByteAnchor(pe, rvas[kRvaWinUpdate], anchors);
+        TryAppendByteAnchor(pe, rvas[kRvaWinClick], anchors);
+        TryAppendByteAnchor(pe, rvas[kRvaPostCmd], anchors);
+        TryAppendByteAnchor(pe, rvas[kRvaChangePlayerCtor], anchors);
+        TryAppendByteAnchor(pe, rvas[kRvaDipGetCasualties], anchors);
+        TryAppendByteAnchor(pe, rvas[kRvaSetGameSpeed], anchors);
+        if (!anchors.empty()) {
+            sig_engine::RvaDiskCache::SaveWithAnchors(
+                cacheCfg, peFp, tableHash, rvas, offs, nullptr, 0u, anchors);
+        }
+    }
 
     QueryPerformanceCounter(&t1);
     double ms = (freq.QuadPart > 0) ? (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart : 0.0;
     Log("[sig_engine 0-RVA] hoi4.exe(ts=0x%08X img=0x%08X) resolved in %.2fms (%s)",
         exeTs, exeImgSize, ms, loadedFromCache ? "v4_anchor_cache" : "fresh_cold_index");
-    Log("[CONTRACT] GameState=%d WinStruct=%d WinParent=%d PostCmd=%d IsAI=%d FowRef=%d ObsSw=%d WarStats=%d UnitBoost=%d BoxScale=%d TimeCtrl=%d NoGui=%d",
+    Log("[CONTRACT] GameState=%d WinStruct=%d WinParent=%d PostCmd=%d IsAI=%d FowRef=%d ObsSw=%d WarStats=%d UnitBoost=%d BoxScale=%d TimeCtrl=%d AudioMute=%d NoGui=%d",
         (int)g_Off.contractGameState, (int)g_Off.contractWinStruct, (int)g_Off.contractWinParent,
         (int)g_Off.contractPostCmd, (int)g_Off.contractIsAi, (int)g_Off.contractFowRefresh,
         (int)g_Off.contractObserveSwitch, (int)g_Off.contractWarStats, (int)g_Off.contractUnitBoost,
-        (int)g_Off.contractMapIconScale, (int)g_Off.contractTimeControl, (int)(g_pbNoGui != nullptr));
+        (int)g_Off.contractMapIconScale, (int)g_Off.contractTimeControl, (int)g_Off.contractAudioMute,
+        (int)(g_pbNoGui != nullptr));
 
-    perf_hook::BeginHookBatch();
-    if (isAiVtbl && g_Off.contractIsAi) {
-        HookEngine::InstallVTableHook(g_VtIsAiEval, isAiVtbl, 22, &Hook_CIsAITrigger_Eval, "CIsAITrigger::Eval");
-        if (vtFocusView) {
-            HookEngine::InstallVTableHook(g_VtFocusViewUpd2, vtFocusView, 2, &Hook_UiViewSpoofWrapper<&g_VtFocusViewUpd2>, "CNationalFocusView::Upd2");
-            HookEngine::InstallVTableHook(g_VtFocusViewUpd4, vtFocusView, 4, &Hook_UiViewSpoofWrapper<&g_VtFocusViewUpd4>, "CNationalFocusView::Upd4");
-        }
-        if (vtFocusInfo) {
-            HookEngine::InstallVTableHook(g_VtFocusInfoUpd, vtFocusInfo, 0, &Hook_UiViewSpoofWrapper<&g_VtFocusInfoUpd>, "CNationalFocusInfoWindow::Upd");
-        }
-        if (vtDecView) {
-            HookEngine::InstallVTableHook(g_VtDecViewUpd2, vtDecView, 2, &Hook_UiViewSpoofWrapper<&g_VtDecViewUpd2>, "CCountryDecisionView::Upd2");
-            HookEngine::InstallVTableHook(g_VtDecViewUpd4, vtDecView, 4, &Hook_UiViewSpoofWrapper<&g_VtDecViewUpd4>, "CCountryDecisionView::Upd4");
-        }
-        if (vtCmdSgui) {
-            HookEngine::InstallVTableHook(g_VtCmdSguiValid, vtCmdSgui, 9,  &Hook_ForcedCmdSpoofWrapper<&g_VtCmdSguiValid>, "CExecuteScriptedWindowEffect::IsValid");
-            HookEngine::InstallVTableHook(g_VtCmdSguiExec,  vtCmdSgui, 10, &Hook_ForcedCmdSpoofWrapper<&g_VtCmdSguiExec>,  "CExecuteScriptedWindowEffect::Exec");
-        }
-        if (vtCmdFocus) {
-            HookEngine::InstallVTableHook(g_VtCmdFocusValid, vtCmdFocus, 9,  &Hook_ForcedCmdSpoofWrapper<&g_VtCmdFocusValid>, "CSetNationalFocusCommand::IsValid");
-            HookEngine::InstallVTableHook(g_VtCmdFocusExec,  vtCmdFocus, 10, &Hook_ForcedCmdSpoofWrapper<&g_VtCmdFocusExec>,  "CSetNationalFocusCommand::Exec");
-        }
-        if (vtCmdDec) {
-            HookEngine::InstallVTableHook(g_VtCmdDecValid, vtCmdDec, 9,  &Hook_ForcedCmdSpoofWrapper<&g_VtCmdDecValid>, "CSelectDecisionCommand::IsValid");
-            HookEngine::InstallVTableHook(g_VtCmdDecExec,  vtCmdDec, 10, &Hook_ForcedCmdSpoofWrapper<&g_VtCmdDecExec>,  "CSelectDecisionCommand::Exec");
-        }
-        if (vtCmdTDec) {
-            HookEngine::InstallVTableHook(g_VtCmdTDecValid, vtCmdTDec, 9,  &Hook_ForcedCmdSpoofWrapper<&g_VtCmdTDecValid>, "CSelectTargetedDecisionCommand::IsValid");
-            HookEngine::InstallVTableHook(g_VtCmdTDecExec,  vtCmdTDec, 10, &Hook_ForcedCmdSpoofWrapper<&g_VtCmdTDecExec>,  "CSelectTargetedDecisionCommand::Exec");
-        }
-    }
+    int viewHooksInstalled = 0;
+    int cmdHooksInstalled  = 0;
+    int audioHooksInstalled = 0;
 
-    if (mgrVtbl)                               HookEngine::InstallVTableHook(g_VtMgrUpdate, mgrVtbl, 7, &Hook_CScriptedWindowManager_Update, "CScriptedWindowManager::Update");
-    if (pWinUpdate && g_Off.contractWinStruct) HookEngine::InstallDetourAuto(g_DetourWinUpdate, pWinUpdate, &Hook_CScriptedWindow_Update, "CScriptedWindow::Update");
-    if (pWinClick)                             HookEngine::InstallDetourAuto(g_DetourWinClick,  pWinClick,  &Hook_CScriptedWindow_OnButtonClick, "CScriptedWindow::OnButtonClick");
-    if (pPostCmd && g_Off.contractPostCmd)     HookEngine::InstallDetourAuto(g_DetourPostCmd,   pPostCmd,   &Hook_CSession_PostCommand, "CSession::PostCommand");
-    if (pGuiRenderRec && g_Off.contractMapIconScale) {
-        if (!HookEngine::InstallDetourAuto(g_DetourGuiRenderRec, pGuiRenderRec, &Hook_CGui_RenderRecursive, "CGui::RenderRecursive")) {
-            Log("WARNING: GuiRec hook failed at RVA 0x%X (bytes: %02X %02X %02X %02X %02X)",
-                toRva(pGuiRenderRec), pGuiRenderRec[0], pGuiRenderRec[1], pGuiRenderRec[2], pGuiRenderRec[3], pGuiRenderRec[4]);
+    {
+        HookEngine::ScopedCrossPluginHookLock crossLock(5000);
+        perf_hook::PatchTransaction tx(true);
+
+        if (isAiVtbl && g_Off.contractIsAi) {
+            HookEngine::InstallVTableHook(g_VtIsAiEval, isAiVtbl, 22, &Hook_CIsAITrigger_Eval, "CIsAITrigger::Eval");
+
+            struct ViewSlotSpec { CacheRvaSlot rvaSlot; size_t vtIdx; const char* name; };
+            static const ViewSlotSpec kViews[] = {
+                { kRvaVtFocusView,        2,  "CNationalFocusView::Upd2" },
+                { kRvaVtFocusView,        4,  "CNationalFocusView::Upd4" },
+                { kRvaVtFocusInfo,        0,  "CNationalFocusInfoWindow::Upd" },
+                { kRvaVtDecView,          2,  "CCountryDecisionView::Upd2" },
+                { kRvaVtDecView,          4,  "CCountryDecisionView::Upd4" },
+                { kRvaVtDipView,          2,  "CCountryDiplomacyView::Upd2" },
+                { kRvaVtDipView,          4,  "CCountryDiplomacyView::Upd4" },
+                { kRvaVtTechView,         2,  "CCountryTechnologyView::Upd2" },
+                { kRvaVtTechView,         4,  "CCountryTechnologyView::Upd4" },
+                { kRvaVtPolView,          2,  "CCountryPoliticsView::Upd2" },
+                { kRvaVtPolView,          4,  "CCountryPoliticsView::Upd4" },
+                { kRvaVtEventWin,         2,  "CEventWindow::Upd" },
+                { kRvaVtScriptedDipPopup, 1,  "CScriptedDipPopup::Upd1" },
+                { kRvaVtScriptedDipPopup, 11, "CScriptedDipPopup::Upd11" },
+            };
+            size_t vi = 0;
+            for (const auto& vs : kViews) {
+                if (vi >= kMaxViewSpoofHooks) break;
+                void** vt = reinterpret_cast<void**>(fromRva(rvas[vs.rvaSlot]));
+                if (vt && HookEngine::InstallVTableHook(g_ViewSpoofHooks[vi], vt, vs.vtIdx, kViewSpoofTramps[vi], vs.name)) {
+                    ++viewHooksInstalled;
+                }
+                ++vi;
+            }
+
+            struct CmdClassSpec { CacheRvaSlot rvaSlot; const char* name; };
+            static const CmdClassSpec kCmds[] = {
+                { kRvaVtCmdSgui,        "CExecuteScriptedWindowEffect" },
+                { kRvaVtCmdFocus,       "CSetNationalFocusCommand" },
+                { kRvaVtCmdBypassFocus, "CBypassNationalFocusCommand" },
+                { kRvaVtCmdContFocus,   "CSetContinuousFocusCommand" },
+                { kRvaVtCmdDec,         "CSelectDecisionCommand" },
+                { kRvaVtCmdTDec,        "CSelectTargetedDecisionCommand" },
+                { kRvaVtCmdEventOpt,    "CSelectEventOptionCommand" },
+                { kRvaVtCmdDipAct,      "CDiplomaticActionCommand" },
+                { kRvaVtCmdResearch,    "CSetResearchCommand" },
+                { kRvaVtCmdUnlockRes,   "CUnlockResearchCommand" },
+                { kRvaVtCmdXorRes,      "CSetXORResearchCommand" },
+                { kRvaVtCmdAddIdea,     "CAddIdeaCommand" },
+                { kRvaVtCmdAddAdv,      "CAddAdvisorCommand" },
+                { kRvaVtCmdRepIdea,     "CReplaceIdeaCommand" },
+                { kRvaVtCmdRepAdv,      "CReplaceAdvisorCommand" },
+                { kRvaVtCmdRemIdea,     "CRemoveIdeaCommand" },
+                { kRvaVtCmdRemAdv,      "CRemoveAdvisorCommand" },
+            };
+            size_t ci = 0;
+            for (const auto& cs : kCmds) {
+                if (ci + 1 >= kMaxCmdSpoofHooks) break;
+                void** vt = reinterpret_cast<void**>(fromRva(rvas[cs.rvaSlot]));
+                if (vt) {
+                    g_CmdHookIsExec[ci] = false;
+                    if (HookEngine::InstallVTableHook(g_CmdSpoofHooks[ci], vt, 9, kCmdSpoofTramps[ci], cs.name)) ++cmdHooksInstalled;
+                    g_CmdHookIsExec[ci + 1] = true;
+                    if (HookEngine::InstallVTableHook(g_CmdSpoofHooks[ci + 1], vt, 10, kCmdSpoofTramps[ci + 1], cs.name)) ++cmdHooksInstalled;
+                }
+                ci += 2;
+            }
         }
+
+        // Super Event Audio Mute vtable hooks
+        if (g_Off.contractAudioMute) {
+            const CacheRvaSlot audioRvas[kNumAudioHooks] = {
+                kRvaVtPlaySong, kRvaVtSoundEff, kRvaVtScopedPlaySong, kRvaVtScopedSoundEff
+            };
+            const char* audioNames[kNumAudioHooks] = {
+                "CPlaySongEffect::Exec", "CSoundEffect::Exec",
+                "CScopedPlaySongEffect::Exec", "CScopedSoundEffect::Exec"
+            };
+            for (size_t ai = 0; ai < kNumAudioHooks; ++ai) {
+                void** vt = reinterpret_cast<void**>(fromRva(rvas[audioRvas[ai]]));
+                if (vt && g_AudioStrOff[ai] > 0 &&
+                    HookEngine::InstallVTableHook(g_AudioHooks[ai], vt, 13, kAudioEffectTramps[ai], audioNames[ai])) {
+                    ++audioHooksInstalled;
+                }
+            }
+        }
+
+        if (mgrVtbl)                               HookEngine::InstallVTableHook(g_VtMgrUpdate, mgrVtbl, 7, &Hook_CScriptedWindowManager_Update, "CScriptedWindowManager::Update");
+        if (pWinUpdate && g_Off.contractWinStruct) HookEngine::InstallDetourAuto(g_DetourWinUpdate, pWinUpdate, &Hook_CScriptedWindow_Update, "CScriptedWindow::Update");
+        if (pWinClick)                             HookEngine::InstallDetourAuto(g_DetourWinClick,  pWinClick,  &Hook_CScriptedWindow_OnButtonClick, "CScriptedWindow::OnButtonClick");
+        if (pPostCmd && g_Off.contractPostCmd)     HookEngine::InstallDetourAuto(g_DetourPostCmd,   pPostCmd,   &Hook_CSession_PostCommand, "CSession::PostCommand");
+        if (pGuiRenderRec && g_Off.contractMapIconScale) {
+            if (!HookEngine::InstallDetourAuto(g_DetourGuiRenderRec, pGuiRenderRec, &Hook_CGui_RenderRecursive, "CGui::RenderRecursive")) {
+                Log("WARNING: GuiRec hook failed at RVA 0x%X (bytes: %02X %02X %02X %02X %02X)",
+                    toRva(pGuiRenderRec), pGuiRenderRec[0], pGuiRenderRec[1], pGuiRenderRec[2], pGuiRenderRec[3], pGuiRenderRec[4]);
+            }
+        }
+
+        tx.Commit();
     }
-    perf_hook::EndHookBatch();
 
     const auto hStats = perf_hook::GetHookStats();
-    Log("Hooks installed: Mgr=%d(vtbl) Win=%d Click=%d Cmd=%d IsAI=%d GuiRec=%d(%s) InGameIdler=%d | engine_core(vt=%zu near5=%zu abs14=%zu wx=%d conflicts=%zu)",
+    const size_t nConflicts = perf_hook::GetHookConflictCount();
+    Log("Hooks installed: Mgr=%d Win=%d Click=%d Cmd=%d IsAI=%d(views=%d cmds=%d) Audio=%d GuiRec=%d(%s%s%s) | engine_core(vt=%zu near5=%zu abs14=%zu wx=%d conflicts=%zu)",
         (int)g_VtMgrUpdate.installed, (int)g_DetourWinUpdate.installed,
         (int)g_DetourWinClick.installed, (int)g_DetourPostCmd.installed,
-        (int)g_VtIsAiEval.installed, (int)g_DetourGuiRenderRec.installed,
-        g_DetourGuiRenderRec.isE9Chain ? "near5_e9_chain" : (g_DetourGuiRenderRec.usedNear5 ? "near5" : (g_DetourGuiRenderRec.installed ? "abs14" : "off")),
-        (int)(g_InGameIdlerVtbl != nullptr),
+        (int)g_VtIsAiEval.installed, viewHooksInstalled, cmdHooksInstalled, audioHooksInstalled,
+        (int)g_DetourGuiRenderRec.installed, g_DetourGuiRenderRec.ModeTag(),
+        g_DetourGuiRenderRec.foreignOwner[0] ? ":" : "",
+        g_DetourGuiRenderRec.foreignOwner,
         hStats.vtable_hooks, hStats.inline_near5_hooks, hStats.inline_abs14_hooks,
-        (int)hStats.pool_is_wx_sealed, perf_hook::GetHookConflictCount());
+        (int)hStats.pool_is_wx_sealed, nConflicts);
+
+    for (size_t i = 0; i < nConflicts; ++i) {
+        perf_hook::HookConflict cf{};
+        if (perf_hook::GetHookConflict(i, &cf)) {
+            Log("  [HookConflict #%zu] rejected=%s(0x%llX) overlapped existing=%s(0x%llX)",
+                i, cf.rejected_name, static_cast<unsigned long long>(cf.rejected_addr),
+                cf.existing_name, static_cast<unsigned long long>(cf.existing_addr));
+        }
+    }
 
     return g_VtMgrUpdate.installed || g_DetourWinUpdate.installed || g_DetourPostCmd.installed;
 }
 
 void ShutdownHoi4Hooks() {
-    if (g_PureWatchMode.load(std::memory_order_relaxed)) {
-        ApplyPureWatchMode(false);
-    }
-    if (g_UnitScaleWasActive) {
-        SafeApplyUnitCounterScales(1.0f, true);
-        g_UnitScaleWasActive = false;
-    }
     HookEngine::RemoveVTableHook(g_VtMgrUpdate);
-    HookEngine::RemoveVTableHook(g_VtCmdTDecExec);
-    HookEngine::RemoveVTableHook(g_VtCmdTDecValid);
-    HookEngine::RemoveVTableHook(g_VtCmdDecExec);
-    HookEngine::RemoveVTableHook(g_VtCmdDecValid);
-    HookEngine::RemoveVTableHook(g_VtCmdFocusExec);
-    HookEngine::RemoveVTableHook(g_VtCmdFocusValid);
-    HookEngine::RemoveVTableHook(g_VtCmdSguiExec);
-    HookEngine::RemoveVTableHook(g_VtCmdSguiValid);
-    HookEngine::RemoveVTableHook(g_VtDecViewUpd4);
-    HookEngine::RemoveVTableHook(g_VtDecViewUpd2);
-    HookEngine::RemoveVTableHook(g_VtFocusInfoUpd);
-    HookEngine::RemoveVTableHook(g_VtFocusViewUpd4);
-    HookEngine::RemoveVTableHook(g_VtFocusViewUpd2);
+    for (auto& h : g_AudioHooks)     HookEngine::RemoveVTableHook(h);
+    for (auto& h : g_CmdSpoofHooks)  HookEngine::RemoveVTableHook(h);
+    for (auto& h : g_ViewSpoofHooks) HookEngine::RemoveVTableHook(h);
     HookEngine::RemoveVTableHook(g_VtIsAiEval);
 
     HookEngine::RemoveDetour(g_DetourGuiRenderRec);
     HookEngine::RemoveDetour(g_DetourPostCmd);
     HookEngine::RemoveDetour(g_DetourWinClick);
     HookEngine::RemoveDetour(g_DetourWinUpdate);
-    Log("All hooks removed cleanly.");
 }
 
 bool IsPureWatchModeActive() {
@@ -1742,11 +2272,11 @@ bool IsPureWatchModeActive() {
 }
 
 bool IsGamePaused() {
-    return SafeIsGamePaused();
+    return g_SnapIsPaused.load(std::memory_order_relaxed);
 }
 
 int GetGameSpeed() {
-    return SafeReadGameSpeed();
+    return g_SnapGameSpeed.load(std::memory_order_relaxed);
 }
 
 bool HasTimeControls() {
@@ -1759,6 +2289,12 @@ void RequestSetGameSpeed(int speed1to5) {
     g_PendingSetSpeed.store(speed1to5, std::memory_order_relaxed);
 }
 
+void RequestObserveCountry(int32_t countryTag) {
+    if (countryTag > 0) {
+        g_PendingObserveTag.store(countryTag, std::memory_order_relaxed);
+    }
+}
+
 int GetEffectiveUnitCounterScalePct() {
     if (g_PureWatchMode.load(std::memory_order_relaxed)) {
         return g_Config.unitCounterScalePct.load(std::memory_order_relaxed);
@@ -1766,16 +2302,22 @@ int GetEffectiveUnitCounterScalePct() {
     return 100;
 }
 
-void CycleUnitCounterScale() {
+void StepUnitCounterScale(int delta) {
     static const int kSteps[] = { 60, 75, 100, 135, 165 };
     int cur = g_Config.unitCounterScalePct.load(std::memory_order_relaxed);
-    int nxt = kSteps[0];
+    int idx = 0;
     for (int i = 0; i < 5; ++i) {
-        if (cur < kSteps[i]) { nxt = kSteps[i]; break; }
+        if (kSteps[i] == cur) { idx = i; break; }
     }
+    idx = (idx + delta + 5) % 5;
+    int nxt = kSteps[idx];
     g_Config.unitCounterScalePct.store(nxt, std::memory_order_relaxed);
-    SaveConfig();
+    RequestSaveConfigAsync();
     Log("Pure Watch Unit Counter Scale -> %d%%", nxt);
+}
+
+void CycleUnitCounterScale() {
+    StepUnitCounterScale(+1);
 }
 
 WarWatchSnapshot GetWarWatchSnapshot() {
@@ -1785,20 +2327,17 @@ WarWatchSnapshot GetWarWatchSnapshot() {
 
 RuntimeStatus GetRuntimeStatus() {
     RuntimeStatus st;
-    st.hasHumanAiFlag   = (g_pbHumanAI != nullptr);
-    st.hasFowFlag       = (g_pbFow != nullptr);
-    st.hasObserveSwitch = g_Off.contractObserveSwitch;
-    st.pureWatchMode    = g_PureWatchMode.load(std::memory_order_relaxed);
-
-    int32_t playerTag = 0, observedTag = 0;
-    bool actualMatch = IsInActualMatch();
-    if (SafeReadGameStateTags(playerTag, observedTag)) {
-        st.inGame = actualMatch;
-        st.isObserver = actualMatch && (playerTag <= 0);
-        st.canSwitchToPlayer = (observedTag > 0) || (g_LastPlayerTagBeforeObs.load(std::memory_order_relaxed) > 0);
-    }
-    if (g_pbHumanAI) st.humanAiEnabled = (*g_pbHumanAI != 0);
-    if (g_pbFow)     st.fowEnabled     = (*g_pbFow != 0);
+    st.hasHumanAiFlag    = (g_pbHumanAI != nullptr);
+    st.hasFowFlag        = (g_pbFow != nullptr);
+    st.hasObserveSwitch  = g_Off.contractObserveSwitch;
+    st.pureWatchMode     = g_PureWatchMode.load(std::memory_order_relaxed);
+    st.inGame            = g_SnapInMatch.load(std::memory_order_relaxed);
+    st.isObserver        = g_SnapIsObserver.load(std::memory_order_relaxed);
+    st.canSwitchToPlayer = g_SnapCanSwitchToPlayer.load(std::memory_order_relaxed);
+    st.isPaused          = g_SnapIsPaused.load(std::memory_order_relaxed);
+    st.gameSpeed         = g_SnapGameSpeed.load(std::memory_order_relaxed);
+    st.fowEnabled        = g_SnapFowEnabled.load(std::memory_order_relaxed);
+    st.humanAiEnabled    = g_SnapHumanAiEnabled.load(std::memory_order_relaxed);
     return st;
 }
 

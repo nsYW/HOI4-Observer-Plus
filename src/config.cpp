@@ -4,8 +4,11 @@
 #include <cstdio>
 #include <cstdarg>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <mutex>
 #include <ctime>
+#include <algorithm>
 
 namespace ObsPlus {
 
@@ -14,6 +17,12 @@ std::wstring g_PluginDir;
 static std::wstring g_IniPath;
 static std::string  g_LogPathUtf8;
 static std::atomic<uint32_t> g_LogChannel{ eng::log::kInvalidChannel };
+
+static std::mutex g_ConfigIoMutex;
+static SRWLOCK    g_RuleLock = SRWLOCK_INIT;
+static std::vector<std::string> g_SguiAllowRules;
+static std::vector<std::string> g_SguiBlockRules;
+static std::atomic<bool> g_HasCustomRules{ false };
 
 static std::string WideToUtf8(const std::wstring& ws) {
     if (ws.empty()) return {};
@@ -47,9 +56,9 @@ static int SanitizeUnitCounterScalePct(int pct) {
 }
 
 void InitPaths(HMODULE hMod) {
-    wchar_t buf[MAX_PATH] = {};
-    GetModuleFileNameW(hMod, buf, MAX_PATH);
-    std::wstring full(buf);
+    std::vector<wchar_t> buf(4096, L'\0');
+    DWORD len = GetModuleFileNameW(hMod, buf.data(), static_cast<DWORD>(buf.size()));
+    std::wstring full(buf.data(), (len > 0 && len < buf.size()) ? len : wcslen(buf.data()));
     size_t slash = full.find_last_of(L"\\/");
     g_PluginDir = (slash != std::wstring::npos) ? full.substr(0, slash) : L".";
 
@@ -116,13 +125,59 @@ void ShutdownLogger(bool processTerminating) {
     eng::log::ShutdownAsyncLogger(processTerminating);
 }
 
+int CheckCustomSguiRule(const char* keyLow, const char* winNameLow) {
+    if (!g_HasCustomRules.load(std::memory_order_acquire)) return 0;
+    AcquireSRWLockShared(&g_RuleLock);
+    int res = 0;
+    for (const auto& r : g_SguiAllowRules) {
+        if ((keyLow && keyLow[0] && std::strstr(keyLow, r.c_str()) != nullptr) ||
+            (winNameLow && winNameLow[0] && std::strstr(winNameLow, r.c_str()) != nullptr)) {
+            res = 1;
+            break;
+        }
+    }
+    if (res == 0) {
+        for (const auto& r : g_SguiBlockRules) {
+            if ((keyLow && keyLow[0] && std::strstr(keyLow, r.c_str()) != nullptr) ||
+                (winNameLow && winNameLow[0] && std::strstr(winNameLow, r.c_str()) != nullptr)) {
+                res = -1;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_RuleLock);
+    return res;
+}
+
+bool HasCustomSguiRules() {
+    return g_HasCustomRules.load(std::memory_order_acquire);
+}
+
+void AddCustomSguiRule(const std::string& pattern, bool allow) {
+    std::string p = ToLowerStr(Trim(pattern));
+    if (p.empty()) return;
+    AcquireSRWLockExclusive(&g_RuleLock);
+    auto& target = allow ? g_SguiAllowRules : g_SguiBlockRules;
+    auto& other  = allow ? g_SguiBlockRules : g_SguiAllowRules;
+    other.erase(std::remove(other.begin(), other.end(), p), other.end());
+    if (std::find(target.begin(), target.end(), p) == target.end()) {
+        target.push_back(p);
+    }
+    g_HasCustomRules.store(!g_SguiAllowRules.empty() || !g_SguiBlockRules.empty(), std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_RuleLock);
+    RequestSaveConfigAsync();
+}
+
 void LoadConfig() {
+    std::lock_guard<std::mutex> lk(g_ConfigIoMutex);
     std::ifstream ifs(g_IniPath);
     if (!ifs.is_open()) {
         Log("No existing INI found, using v1.0 defaults.");
         return;
     }
 
+    std::vector<std::string> allowRules;
+    std::vector<std::string> blockRules;
     std::string section;
     std::string line;
     while (std::getline(ifs, line)) {
@@ -147,11 +202,17 @@ void LoadConfig() {
             else if (k == "PreserveEmbeddedHud") g_Config.preserveEmbeddedHud.store(bv);
             else if (k == "BlockMiscPopups") g_Config.blockMiscPopups.store(bv);
             else if (k == "BlockSuperEvents") g_Config.blockSuperEvents.store(bv);
+            else if (k == "MuteBlockedSuperEvents") g_Config.muteBlockedSuperEvents.store(bv);
             else if (k == "BlockIndependentPanels") g_Config.blockIndependentPanels.store(bv);
             else if (k == "AllowManualClickOpen") g_Config.allowManualClickOpen.store(bv);
+            else if (k == "AutoUnpausePureWatch") g_Config.autoUnpausePureWatch.store(bv);
+            else if (k == "CumulativeCasualties") g_Config.cumulativeCasualties.store(bv);
+            else if (k == "WatchBarAutoHide") g_Config.watchBarAutoHide.store(bv);
             else if (k == "ShowFloatingButton") g_Config.showFloatingButton.store(bv);
             else if (k == "FloatBtnX") g_Config.floatBtnX.store(std::atoi(v.c_str()));
             else if (k == "FloatBtnY") g_Config.floatBtnY.store(std::atoi(v.c_str()));
+            else if (k == "FloatBtnNormX") g_Config.floatBtnNormX.store(static_cast<float>(std::atof(v.c_str())));
+            else if (k == "FloatBtnNormY") g_Config.floatBtnNormY.store(static_cast<float>(std::atof(v.c_str())));
             else if (k == "Language") {
                 std::string lv = ToLowerStr(v);
                 if (lv == "en" || lv == "english" || lv == "1") g_Config.language.store(1);
@@ -161,42 +222,101 @@ void LoadConfig() {
             else if (k == "UnitCounterScalePct") {
                 g_Config.unitCounterScalePct.store(SanitizeUnitCounterScalePct(std::atoi(v.c_str())));
             }
+        } else if (section == "SguiAllow") {
+            std::string p = ToLowerStr(line);
+            size_t eq = p.find('=');
+            if (eq != std::string::npos) p = Trim(p.substr(0, eq));
+            if (!p.empty()) allowRules.push_back(p);
+        } else if (section == "SguiBlock") {
+            std::string p = ToLowerStr(line);
+            size_t eq = p.find('=');
+            if (eq != std::string::npos) p = Trim(p.substr(0, eq));
+            if (!p.empty()) blockRules.push_back(p);
         }
     }
 
-    Log("Loaded INI: unlock=%d spoofAi=%d miscPop=%d superEvt=%d indep=%d manualGrace=%d counterScale=%d%%",
+    AcquireSRWLockExclusive(&g_RuleLock);
+    g_SguiAllowRules = std::move(allowRules);
+    g_SguiBlockRules = std::move(blockRules);
+    g_HasCustomRules.store(!g_SguiAllowRules.empty() || !g_SguiBlockRules.empty(), std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_RuleLock);
+
+    Log("Loaded INI: unlock=%d spoofAi=%d miscPop=%d superEvt=%d muteSE=%d indep=%d manualGrace=%d counterScale=%d%% customRules=%zu/%zu",
         (int)g_Config.unlockObserverCommands.load(),
         (int)g_Config.spoofObservedAsHumanInUi.load(),
         (int)g_Config.blockMiscPopups.load(),
         (int)g_Config.blockSuperEvents.load(),
+        (int)g_Config.muteBlockedSuperEvents.load(),
         (int)g_Config.blockIndependentPanels.load(),
         (int)g_Config.allowManualClickOpen.load(),
-        g_Config.unitCounterScalePct.load());
+        g_Config.unitCounterScalePct.load(),
+        g_SguiAllowRules.size(), g_SguiBlockRules.size());
 }
 
 void SaveConfig() {
-    std::ofstream ofs(g_IniPath, std::ios::trunc);
-    if (!ofs.is_open()) return;
+    std::lock_guard<std::mutex> lk(g_ConfigIoMutex);
+    if (g_IniPath.empty()) return;
 
-    ofs << "[Settings]\n";
-    ofs << "UnlockObserverCommands=" << (g_Config.unlockObserverCommands.load() ? 1 : 0) << "\n";
-    ofs << "SpoofObservedAsHumanInUi=" << (g_Config.spoofObservedAsHumanInUi.load() ? 1 : 0) << "\n";
-    ofs << "AutoFixPlayAsObservedEvents=" << (g_Config.autoFixPlayAsObservedEvents.load() ? 1 : 0) << "\n";
-    ofs << "AutoDisableFowInObserver=" << (g_Config.autoDisableFowInObserver.load() ? 1 : 0) << "\n";
-    ofs << "AllowEventsInObserver=" << (g_Config.allowEventsInObserver.load() ? 1 : 0) << "\n";
-    ofs << "SmartFilterOnlyInObserver=" << (g_Config.smartFilterOnlyInObserver.load() ? 1 : 0) << "\n";
-    ofs << "PreserveEmbeddedHud=" << (g_Config.preserveEmbeddedHud.load() ? 1 : 0) << "\n";
-    ofs << "BlockMiscPopups=" << (g_Config.blockMiscPopups.load() ? 1 : 0) << "\n";
-    ofs << "BlockSuperEvents=" << (g_Config.blockSuperEvents.load() ? 1 : 0) << "\n";
-    ofs << "BlockIndependentPanels=" << (g_Config.blockIndependentPanels.load() ? 1 : 0) << "\n";
-    ofs << "AllowManualClickOpen=" << (g_Config.allowManualClickOpen.load() ? 1 : 0) << "\n";
-    ofs << "ShowFloatingButton=" << (g_Config.showFloatingButton.load() ? 1 : 0) << "\n";
-    ofs << "FloatBtnX=" << g_Config.floatBtnX.load() << "\n";
-    ofs << "FloatBtnY=" << g_Config.floatBtnY.load() << "\n";
-    int lang = g_Config.language.load();
-    ofs << "Language=" << (lang == 1 ? "en" : (lang == 0 ? "zh" : "auto")) << "\n";
-    ofs << "UnitCounterScalePct=" << g_Config.unitCounterScalePct.load() << "\n";
-    ofs.flush();
+    std::vector<std::string> allowCopy, blockCopy;
+    AcquireSRWLockShared(&g_RuleLock);
+    allowCopy = g_SguiAllowRules;
+    blockCopy = g_SguiBlockRules;
+    ReleaseSRWLockShared(&g_RuleLock);
+
+    std::wstring tmpPath = g_IniPath + L".tmp";
+    {
+        std::ofstream ofs(tmpPath, std::ios::trunc | std::ios::binary);
+        if (!ofs.is_open()) return;
+
+        ofs << "[Settings]\n";
+        ofs << "UnlockObserverCommands=" << (g_Config.unlockObserverCommands.load() ? 1 : 0) << "\n";
+        ofs << "SpoofObservedAsHumanInUi=" << (g_Config.spoofObservedAsHumanInUi.load() ? 1 : 0) << "\n";
+        ofs << "AutoFixPlayAsObservedEvents=" << (g_Config.autoFixPlayAsObservedEvents.load() ? 1 : 0) << "\n";
+        ofs << "AutoDisableFowInObserver=" << (g_Config.autoDisableFowInObserver.load() ? 1 : 0) << "\n";
+        ofs << "AllowEventsInObserver=" << (g_Config.allowEventsInObserver.load() ? 1 : 0) << "\n";
+        ofs << "SmartFilterOnlyInObserver=" << (g_Config.smartFilterOnlyInObserver.load() ? 1 : 0) << "\n";
+        ofs << "PreserveEmbeddedHud=" << (g_Config.preserveEmbeddedHud.load() ? 1 : 0) << "\n";
+        ofs << "BlockMiscPopups=" << (g_Config.blockMiscPopups.load() ? 1 : 0) << "\n";
+        ofs << "BlockSuperEvents=" << (g_Config.blockSuperEvents.load() ? 1 : 0) << "\n";
+        ofs << "MuteBlockedSuperEvents=" << (g_Config.muteBlockedSuperEvents.load() ? 1 : 0) << "\n";
+        ofs << "BlockIndependentPanels=" << (g_Config.blockIndependentPanels.load() ? 1 : 0) << "\n";
+        ofs << "AllowManualClickOpen=" << (g_Config.allowManualClickOpen.load() ? 1 : 0) << "\n";
+        ofs << "AutoUnpausePureWatch=" << (g_Config.autoUnpausePureWatch.load() ? 1 : 0) << "\n";
+        ofs << "CumulativeCasualties=" << (g_Config.cumulativeCasualties.load() ? 1 : 0) << "\n";
+        ofs << "WatchBarAutoHide=" << (g_Config.watchBarAutoHide.load() ? 1 : 0) << "\n";
+        ofs << "ShowFloatingButton=" << (g_Config.showFloatingButton.load() ? 1 : 0) << "\n";
+        ofs << "FloatBtnX=" << g_Config.floatBtnX.load() << "\n";
+        ofs << "FloatBtnY=" << g_Config.floatBtnY.load() << "\n";
+        ofs << "FloatBtnNormX=" << g_Config.floatBtnNormX.load() << "\n";
+        ofs << "FloatBtnNormY=" << g_Config.floatBtnNormY.load() << "\n";
+        int lang = g_Config.language.load();
+        ofs << "Language=" << (lang == 1 ? "en" : (lang == 0 ? "zh" : "auto")) << "\n";
+        ofs << "UnitCounterScalePct=" << g_Config.unitCounterScalePct.load() << "\n";
+
+        if (!allowCopy.empty()) {
+            ofs << "\n[SguiAllow]\n";
+            for (const auto& r : allowCopy) ofs << r << "\n";
+        }
+        if (!blockCopy.empty()) {
+            ofs << "\n[SguiBlock]\n";
+            for (const auto& r : blockCopy) ofs << r << "\n";
+        }
+        ofs.flush();
+        if (!ofs.good()) return;
+    }
+
+    // Atomic replacement prevents 0-byte INI truncation on crash or concurrent writes
+    if (!MoveFileExW(tmpPath.c_str(), g_IniPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        MoveFileExW(tmpPath.c_str(), g_IniPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+}
+
+void RequestSaveConfigAsync() {
+    // Queue lightweight threadpool work item so WH_GETMESSAGE never stalls on disk I/O
+    QueueUserWorkItem([](LPVOID) -> DWORD {
+        SaveConfig();
+        return 0;
+    }, nullptr, WT_EXECUTEDEFAULT);
 }
 
 } // namespace ObsPlus

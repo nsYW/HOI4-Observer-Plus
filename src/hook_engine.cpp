@@ -1,8 +1,11 @@
 #include "hook_engine.h"
 #include "hook_util.h"
+#include "compat_shield.h"
+#include "body_contract.h"
 #include "x64_len_dec.h"
 #include <cstring>
 #include <cstdlib>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -15,6 +18,24 @@ sig_engine::RttiIndex g_HostRtti{};
 bool                  g_HostRttiBuilt = false;
 
 } // namespace
+
+ScopedCrossPluginHookLock::ScopedCrossPluginHookLock(DWORD timeoutMs) {
+    wchar_t name[96];
+    swprintf_s(name, L"Local\\HOI4_Plugin_HookBatch_%lu", static_cast<unsigned long>(GetCurrentProcessId()));
+    hMutex_ = CreateMutexW(nullptr, FALSE, name);
+    if (hMutex_) {
+        DWORD res = WaitForSingleObject(hMutex_, timeoutMs);
+        locked_ = (res == WAIT_OBJECT_0 || res == WAIT_ABANDONED);
+    }
+}
+
+ScopedCrossPluginHookLock::~ScopedCrossPluginHookLock() {
+    if (hMutex_) {
+        if (locked_) ReleaseMutex(hMutex_);
+        CloseHandle(hMutex_);
+        hMutex_ = nullptr;
+    }
+}
 
 bool InitHostPe(HMODULE hExe) {
     if (!hExe) return false;
@@ -67,42 +88,56 @@ ModuleRegion GetTextSection(HMODULE hMod) {
 uint8_t* ScanPatternRange(uint8_t* start, size_t size, const char* idaPattern) {
     if (!start || size == 0 || !idaPattern) return nullptr;
 
-    std::vector<int> bytes;
+    uint8_t pat[128];
+    uint8_t msk[128];
+    size_t patLen = 0;
     const char* p = idaPattern;
-    while (*p) {
+    while (*p && patLen < sizeof(pat)) {
         while (*p == ' ' || *p == '\t') ++p;
         if (!*p) break;
         if (*p == '?') {
-            bytes.push_back(-1);
+            pat[patLen] = 0;
+            msk[patLen] = 0;
+            ++patLen;
             while (*p == '?') ++p;
         } else {
             char* end = nullptr;
             unsigned long val = std::strtoul(p, &end, 16);
             if (end == p) break;
-            bytes.push_back(static_cast<int>(val & 0xFF));
+            pat[patLen] = static_cast<uint8_t>(val & 0xFFu);
+            msk[patLen] = 1;
+            ++patLen;
             p = end;
         }
     }
-    if (bytes.empty() || bytes.size() > size) return nullptr;
+    if (patLen == 0 || patLen > size) return nullptr;
 
-    const size_t patLen = bytes.size();
+    // Pick first fixed byte as anchor for fast memchr skipping
+    size_t anchorIdx = patLen;
+    for (size_t i = 0; i < patLen; ++i) {
+        if (msk[i]) { anchorIdx = i; break; }
+    }
+    if (anchorIdx == patLen) return start;
+
+    const uint8_t anchorByte = pat[anchorIdx];
     const size_t limit = size - patLen;
-    const int first = bytes[0];
+    const uint8_t* cur = start + anchorIdx;
+    const uint8_t* endPtr = start + limit + anchorIdx + 1;
 
-    for (size_t i = 0; i <= limit; ++i) {
-        if (first != -1 && start[i] != static_cast<uint8_t>(first)) {
-            continue;
-        }
+    while (cur < endPtr) {
+        const auto* hit = static_cast<const uint8_t*>(
+            std::memchr(cur, anchorByte, static_cast<size_t>(endPtr - cur)));
+        if (!hit) return nullptr;
+        const size_t baseOff = static_cast<size_t>(hit - start) - anchorIdx;
         bool match = true;
-        for (size_t j = 1; j < patLen; ++j) {
-            if (bytes[j] != -1 && start[i + j] != static_cast<uint8_t>(bytes[j])) {
+        for (size_t j = 0; j < patLen; ++j) {
+            if (msk[j] && start[baseOff + j] != pat[j]) {
                 match = false;
                 break;
             }
         }
-        if (match) {
-            return start + i;
-        }
+        if (match) return start + baseOff;
+        cur = hit + 1;
     }
     return nullptr;
 }
@@ -120,10 +155,12 @@ FuncBounds FindFunctionBounds(HMODULE hMod, uint8_t* codeAddr) {
     if (g_HostPe.valid && reinterpret_cast<uintptr_t>(hMod) == g_HostPe.base) {
         const uint64_t diff = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(codeAddr) - g_HostPe.base);
         if (diff < g_HostPe.size_of_image) {
-            uint32_t beg = 0u, end = 0u;
-            if (g_HostPe.LookupFunction(static_cast<uint32_t>(diff), beg, end)) {
-                fb.start = reinterpret_cast<uint8_t*>(g_HostPe.base + beg);
-                fb.end   = reinterpret_cast<uint8_t*>(g_HostPe.base + end);
+            uint32_t primary = 0u, chunkBeg = 0u, chunkEnd = 0u;
+            if (g_HostPe.LookupPrimaryFunction(static_cast<uint32_t>(diff), primary, chunkBeg, chunkEnd)) {
+                const uint32_t fullSpan = sig_engine::detail::ResolveFullFunctionSpan(g_HostPe, primary, 0x2000u);
+                fb.start = reinterpret_cast<uint8_t*>(g_HostPe.base + primary);
+                fb.end   = reinterpret_cast<uint8_t*>(g_HostPe.base + primary +
+                    (fullSpan > 0u ? fullSpan : (chunkEnd > primary ? (chunkEnd - primary) : 0u)));
                 return fb;
             }
         }
@@ -131,19 +168,20 @@ FuncBounds FindFunctionBounds(HMODULE hMod, uint8_t* codeAddr) {
     return fb;
 }
 
-void** FindVTableByRtti(HMODULE hMod, const char* className, uint32_t expectedOffset) {
+std::vector<std::pair<uint32_t, void**>> FindAllVTablesByRtti(HMODULE hMod, const char* className) {
+    std::vector<std::pair<uint32_t, void**>> out;
     if (!hMod || !className || !g_HostPe.valid ||
         reinterpret_cast<uintptr_t>(hMod) != g_HostPe.base) {
-        return nullptr;
+        return out;
     }
     if (!g_HostRttiBuilt) {
         g_HostRttiBuilt = g_HostRtti.Build(g_HostPe);
-        if (!g_HostRttiBuilt) return nullptr;
+        if (!g_HostRttiBuilt) return out;
     }
 
     const std::string mangled = std::string(".?AV") + className + "@@";
     const auto* vtblRvas = g_HostRtti.FindByMangledName(mangled);
-    if (!vtblRvas || vtblRvas->empty()) return nullptr;
+    if (!vtblRvas || vtblRvas->empty()) return out;
 
     for (uint32_t vtblRva : *vtblRvas) {
         if (vtblRva < 8u) continue;
@@ -151,9 +189,15 @@ void** FindVTableByRtti(HMODULE hMod, const char* className, uint32_t expectedOf
         if (!g_HostPe.ReadPtrRva(vtblRva - 8u, colRva)) continue;
         uint32_t colOffset = 0u;
         if (!g_HostPe.ReadU32(colRva + 0x04u, colOffset)) continue;
-        if (colOffset == expectedOffset) {
-            return reinterpret_cast<void**>(g_HostPe.base + vtblRva);
-        }
+        out.emplace_back(colOffset, reinterpret_cast<void**>(g_HostPe.base + vtblRva));
+    }
+    return out;
+}
+
+void** FindVTableByRtti(HMODULE hMod, const char* className, uint32_t expectedOffset) {
+    const auto all = FindAllVTablesByRtti(hMod, className);
+    for (const auto& kv : all) {
+        if (kv.first == expectedOffset) return kv.second;
     }
     return nullptr;
 }
@@ -166,7 +210,7 @@ uint8_t* FindStringLeaXref(HMODULE hMod, const char* asciiStr) {
     const size_t slen = std::strlen(asciiStr);
     if (slen == 0) return nullptr;
 
-    const auto strRvas = g_HostPe.FindAllStringsRdata(asciiStr, slen, true, false, 16u);
+    const auto strRvas = g_HostPe.FindAllStringsRdata(asciiStr, slen, true, false, 32u);
     if (strRvas.empty()) return nullptr;
 
     if (g_HostPe.code_index) {
@@ -198,6 +242,10 @@ bool InstallDetourAuto(Detour& d, void* targetFn, void* detourFn, const char* na
     if (!targetFn || !detourFn) return false;
 
     const uintptr_t targetAddr = reinterpret_cast<uintptr_t>(targetFn);
+    const auto insp = eng::compat::InspectTargetOwnership(targetAddr, g_HostPe.base);
+    const bool isForeign = (insp.kind == eng::compat::OwnerKind::ForeignModule ||
+                            insp.kind == eng::compat::OwnerKind::ForeignAnonymous);
+
     uint8_t hdr[16]{};
     bool preExistingE9 = false;
     size_t cetOff = 0u;
@@ -208,7 +256,8 @@ bool InstallDetourAuto(Detour& d, void* targetFn, void* detourFn, const char* na
         }
     }
 
-    void* origTramp = nullptr;
+    // Pass &d.trampoline directly so perf_hook publishes it + MemoryBarrier() BEFORE patching target bytes!
+    void** trampSlot = const_cast<void**>(&d.trampoline);
     bool usedNear5 = false;
     bool ok = perf_hook::InstallInlineVerified(
         name ? name : "detour",
@@ -216,7 +265,7 @@ bool InstallDetourAuto(Detour& d, void* targetFn, void* detourFn, const char* na
         0u,
         true,
         detourFn,
-        &origTramp,
+        trampSlot,
         &usedNear5,
         false);
 
@@ -228,29 +277,32 @@ bool InstallDetourAuto(Detour& d, void* targetFn, void* detourFn, const char* na
             cetOff + 5u,
             0u,
             detourFn,
-            &origTramp,
+            trampSlot,
             &usedNear5,
             false);
     }
 
-    if (!ok || !origTramp) return false;
+    if (!ok || !d.trampoline) return false;
 
-    d.target     = reinterpret_cast<uint8_t*>(targetFn);
-    d.trampoline = reinterpret_cast<uint8_t*>(origTramp);
-    d.isE9Chain  = preExistingE9;
-    d.usedNear5  = usedNear5;
-    d.installed  = true;
+    d.target         = reinterpret_cast<uint8_t*>(targetFn);
+    d.isForeignChain = isForeign || preExistingE9;
+    d.usedNear5      = usedNear5;
+    d.installed      = true;
+    if (isForeign && insp.owner_mod[0]) {
+        strncpy_s(d.foreignOwner, insp.owner_mod, _TRUNCATE);
+    } else if (preExistingE9) {
+        strncpy_s(d.foreignOwner, "e9_stub", _TRUNCATE);
+    } else {
+        d.foreignOwner[0] = '\0';
+    }
     return true;
 }
 
 void RemoveDetour(Detour& d) {
     if (!d.installed || !d.target) return;
     perf_hook::UninstallPatchByTarget(reinterpret_cast<uintptr_t>(d.target));
-    d.target     = nullptr;
-    d.trampoline = nullptr;
-    d.isE9Chain  = false;
-    d.usedNear5  = false;
-    d.installed  = false;
+    d.installed = false;
+    // Intentionally keep d.trampoline readable until process exit/quiescence to prevent UAF race on in-flight callers
 }
 
 bool InstallVTableHook(VTableHook& h, void** vtbl, size_t index, void* hookFn, const char* name) {
@@ -261,19 +313,19 @@ bool InstallVTableHook(VTableHook& h, void** vtbl, size_t index, void* hookFn, c
         return false;
     }
 
-    void* outOrig = nullptr;
+    // Pass &h.origFn directly so perf_hook writes it + MemoryBarrier() BEFORE atomic CAS on vtable!
+    void** origSlot = const_cast<void**>(&h.origFn);
     if (!perf_hook::InstallVTableHook(
             name ? name : "vtable",
             slotAddr,
             reinterpret_cast<uintptr_t>(origVal),
             hookFn,
-            &outOrig)) {
+            origSlot)) {
         return false;
     }
 
     h.vtbl      = vtbl;
     h.index     = index;
-    h.origFn    = outOrig;
     h.installed = true;
     return true;
 }

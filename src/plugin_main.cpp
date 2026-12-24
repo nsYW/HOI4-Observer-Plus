@@ -40,11 +40,16 @@ static DWORD WINAPI PluginMainThread(LPVOID lpParam) {
     ObsPlus::LoadConfig();
     ObsPlus::FlushLogs();
 
-    Sleep(500);
+    // Wait briefly for sibling version.dll plugins (e.g. hoi4_perf_accel.dll) to finish early init,
+    // and serialize hook batches via ScopedCrossPluginHookLock inside InitHoi4Hooks/InstallDxgiHooks.
+    Sleep(250);
     perf_hook::InitNearPool(reinterpret_cast<uintptr_t>(hExe));
     ObsPlus::InitHoi4Hooks();
     ObsPlus::FlushLogs();
+
+    // Installs DXGI hooks and returns cleanly (no idle Sleep loop thread lingering at runtime!)
     ObsPlus::RunOverlayUiThread(hMod);
+    ObsPlus::FlushLogs();
     return 0;
 }
 
@@ -55,20 +60,15 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpvReser
             g_WorkerThread = CreateThread(nullptr, 0, PluginMainThread, hModule, 0, nullptr);
         }
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
-        if (lpvReserved != nullptr) {
-            // Process termination: flush async log rings without locks/waits; skip COM Release & unhooking
-            ObsPlus::ShutdownCrashDump(true);
-            eng::compat::ShutdownCompatShield(true);
-            perf_hook::ShutdownNearPool(true);
-            ObsPlus::ShutdownLogger(true);
-            return TRUE;
+        // Never acquire locks, WaitForSingleObject, FreeLibrary, or SuspendThread under OS Loader Lock!
+        const bool terminating = (lpvReserved != nullptr);
+        ObsPlus::ShutdownCrashDump(true);
+        eng::compat::ShutdownCompatShield(true);
+        perf_hook::ShutdownNearPool(true);
+        if (!terminating) {
+            ObsPlus::StopOverlayUiThread();
         }
-        ObsPlus::StopOverlayUiThread();
-        ObsPlus::ShutdownHoi4Hooks();
-        perf_hook::ShutdownNearPool(false);
-        eng::compat::ShutdownCompatShield(false);
-        ObsPlus::ShutdownCrashDump(false);
-        ObsPlus::ShutdownLogger(false);
+        ObsPlus::ShutdownLogger(true);
         if (g_WorkerThread) {
             CloseHandle(g_WorkerThread);
             g_WorkerThread = nullptr;
