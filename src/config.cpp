@@ -22,6 +22,10 @@ static SRWLOCK    g_RuleLock = SRWLOCK_INIT;
 static std::vector<std::string> g_SguiAllowRules;
 static std::vector<std::string> g_SguiBlockRules;
 static std::atomic<bool> g_HasCustomRules{ false };
+static std::atomic<uint32_t> g_RuleGeneration{ 0 };
+static std::mutex g_SaveMutex;
+static bool g_SaveScheduled = false;
+static bool g_SaveDirty = false;
 
 static std::string WideToUtf8(const std::wstring& ws) {
     if (ws.empty()) return {};
@@ -152,6 +156,10 @@ bool HasCustomSguiRules() {
     return g_HasCustomRules.load(std::memory_order_acquire);
 }
 
+uint32_t CustomRuleGeneration() {
+    return g_RuleGeneration.load(std::memory_order_acquire);
+}
+
 void AddCustomSguiRule(const std::string& pattern, bool allow) {
     std::string p = ToLowerStr(Trim(pattern));
     if (p.empty()) return;
@@ -163,6 +171,7 @@ void AddCustomSguiRule(const std::string& pattern, bool allow) {
         target.push_back(p);
     }
     g_HasCustomRules.store(!g_SguiAllowRules.empty() || !g_SguiBlockRules.empty(), std::memory_order_release);
+    g_RuleGeneration.fetch_add(1, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_RuleLock);
     RequestSaveConfigAsync();
 }
@@ -179,7 +188,10 @@ void LoadConfig() {
     std::vector<std::string> blockRules;
     std::string section;
     std::string line;
+    bool firstLine = true;
     while (std::getline(ifs, line)) {
+        if (firstLine && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
+        firstLine = false;
         line = Trim(line);
         if (line.empty() || line[0] == ';' || line[0] == '#') continue;
         if (line.front() == '[' && line.back() == ']') {
@@ -191,7 +203,8 @@ void LoadConfig() {
             if (eq == std::string::npos) continue;
             std::string k = Trim(line.substr(0, eq));
             std::string v = Trim(line.substr(eq + 1));
-            bool bv = (v == "1" || v == "true" || v == "yes");
+            const auto lower = ToLowerStr(v);
+            bool bv = (lower == "1" || lower == "true" || lower == "yes");
             if (k == "UnlockObserverCommands") g_Config.unlockObserverCommands.store(bv);
             else if (k == "SpoofObservedAsHumanInUi") g_Config.spoofObservedAsHumanInUi.store(bv);
             else if (k == "AutoFixPlayAsObservedEvents") g_Config.autoFixPlayAsObservedEvents.store(bv);
@@ -235,9 +248,11 @@ void LoadConfig() {
     }
 
     AcquireSRWLockExclusive(&g_RuleLock);
+    const auto allowCount = allowRules.size(), blockCount = blockRules.size();
     g_SguiAllowRules = std::move(allowRules);
     g_SguiBlockRules = std::move(blockRules);
     g_HasCustomRules.store(!g_SguiAllowRules.empty() || !g_SguiBlockRules.empty(), std::memory_order_release);
+    g_RuleGeneration.fetch_add(1, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_RuleLock);
 
     Log("Loaded INI: unlock=%d spoofAi=%d miscPop=%d superEvt=%d muteSE=%d indep=%d manualGrace=%d counterScale=%d%% customRules=%zu/%zu",
@@ -249,7 +264,7 @@ void LoadConfig() {
         (int)g_Config.blockIndependentPanels.load(),
         (int)g_Config.allowManualClickOpen.load(),
         g_Config.unitCounterScalePct.load(),
-        g_SguiAllowRules.size(), g_SguiBlockRules.size());
+        allowCount, blockCount);
 }
 
 void SaveConfig() {
@@ -309,11 +324,34 @@ void SaveConfig() {
     }
 }
 
-void RequestSaveConfigAsync() {
-    QueueUserWorkItem([](LPVOID) -> DWORD {
+static DWORD WINAPI DrainConfigWrites(LPVOID) {
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lock(g_SaveMutex);
+            g_SaveDirty = false;
+        }
         SaveConfig();
-        return 0;
-    }, nullptr, WT_EXECUTEDEFAULT);
+        {
+            std::lock_guard<std::mutex> lock(g_SaveMutex);
+            if (!g_SaveDirty) {
+                g_SaveScheduled = false;
+                return 0;
+            }
+        }
+        Sleep(40);
+    }
+}
+
+void RequestSaveConfigAsync() {
+    {
+        std::lock_guard<std::mutex> lock(g_SaveMutex);
+        g_SaveDirty = true;
+        if (g_SaveScheduled) return;
+        g_SaveScheduled = true;
+    }
+    if (!QueueUserWorkItem(DrainConfigWrites, nullptr, WT_EXECUTEDEFAULT)) {
+        DrainConfigWrites(nullptr);
+    }
 }
 
 }

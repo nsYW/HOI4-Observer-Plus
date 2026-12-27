@@ -26,7 +26,7 @@ using D3D11CreateDeviceAndSwapChainFn = HRESULT(WINAPI*)(
 using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
 
 static constexpr int kPanelW    = 360;
-static constexpr int kPanelH    = 208;
+static constexpr int kPanelH    = 224;
 static constexpr int kWatchBarW = 868;
 static constexpr int kWatchBarH = 36;
 static constexpr int kWatchMaxH = 292;
@@ -139,10 +139,35 @@ static bool     g_WatchHasWars       = false;
 static bool     g_LastWatchPaused    = false;
 static int      g_LastWatchSpeed     = 3;
 static uint32_t g_LastWatchGen       = 0;
+static WatchDate g_LastWatchDate;
+static std::wstring g_WatchLossText;
 static int      g_WatchActiveH       = kWatchBarH;
 static std::vector<int32_t> g_LastBoardTags;
 
 static RuntimeStatus g_CachedStatus;
+static WatchNotice g_PanelNotice = WatchNotice::None;
+static bool g_HasTnoAction = false;
+
+static void SyncNotices(bool inMatch, bool watching) {
+    auto notice = inMatch && !watching ? TakeWatchNotice() : WatchNotice::None;
+    if (!inMatch) {
+        g_PanelNotice = WatchNotice::None;
+    } else if (notice != WatchNotice::None) {
+        g_PanelNotice = notice;
+        g_PanelOpen = true;
+        g_PanelDirty = true;
+    }
+    if (!watching && g_WatchListExpanded) {
+        g_WatchListExpanded = false;
+        g_LastBoardTags.clear();
+        g_WatchBarDirty = true;
+    }
+    const bool pending = inMatch && HasPendingTnoEvent();
+    if (g_HasTnoAction != pending) {
+        g_HasTnoAction = pending;
+        g_BtnDirty = g_PanelDirty = true;
+    }
+}
 
 static constexpr UiRect g_RcTitleBar  = { 0,   0, 162, 36 };
 static constexpr UiRect g_RcModeBadge = { 164, 7, 108, 22 };
@@ -155,6 +180,7 @@ static constexpr UiRect g_RcChk[4] = {
     { 14, 96,  kPanelW - 28, 24 },
     { 14, 122, kPanelW - 28, 24 },
 };
+static constexpr UiRect g_RcFooter    = { 14, 195, kPanelW - 28, 22 };
 static constexpr UiRect g_RcPureWatch = { 14,  158, 146, 32 };
 static constexpr UiRect g_RcQuickFow  = { 166, 158, 84,  32 };
 static constexpr UiRect g_RcQuickHai  = { 256, 158, 90,  32 };
@@ -316,6 +342,7 @@ static int ComputePanelHoverId(int lx, int ly) {
     if (g_RcPureWatch.Contains(lx, ly)) return 8;
     if (g_RcQuickFow.Contains(lx, ly))  return 9;
     if (g_RcQuickHai.Contains(lx, ly))  return 10;
+    if (g_HasTnoAction && g_RcFooter.Contains(lx, ly)) return 11;
     return 0;
 }
 
@@ -431,21 +458,23 @@ static void DrawTextRect(HDC hdc, const UiRect& r, const wchar_t* txt, COLORREF 
     SetTextColor(hdc, col);
     HGDIOBJ of = SelectObject(hdc, font);
     RECT rc = { r.x, r.y, r.x + r.w, r.y + r.h };
-    DrawTextW(hdc, txt, -1, &rc, fmt);
+    DrawTextW(hdc, txt, -1, &rc, fmt | DT_NOPREFIX);
     SelectObject(hdc, of);
 }
 
 static void ApplyRoundedBorderPremultAlpha(uint32_t* bits, int w, int h, float rad, int baseAlpha,
-                                           uint8_t brR, uint8_t brG, uint8_t brB, float borderPx) {
+                                           uint8_t brR, uint8_t brG, uint8_t brB, float borderPx,
+                                           UiRect area = {}) {
+    if (!area.w) area = { 0, 0, w, h };
     const float halfW = w * 0.5f;
     const float halfH = h * 0.5f;
     const float inW = halfW - rad - 0.5f;
     const float inH = halfH - rad - 0.5f;
 
-    for (int y = 0; y < h; ++y) {
+    for (int y = area.y; y < area.y + area.h; ++y) {
         float dy = std::fabs((y + 0.5f) - halfH) - inH;
         uint32_t* row = bits + static_cast<size_t>(y) * w;
-        for (int x = 0; x < w; ++x) {
+        for (int x = area.x; x < area.x + area.w; ++x) {
             float dx = std::fabs((x + 0.5f) - halfW) - inW;
             float sdf = (dx > 0.0f && dy > 0.0f)
                 ? (std::sqrt(dx * dx + dy * dy) - rad)
@@ -538,6 +567,14 @@ static void UploadEyeballTexture() {
         }
     }
 
+    if (g_HasTnoAction) {
+        for (int y = 0; y < 12; ++y) {
+            for (int x = 0; x < 12; ++x) {
+                const int r2 = (x - 6) * (x - 6) + (y - 6) * (y - 6);
+                if (r2 <= 34) pxOut[y * w + w - 12 + x] = r2 <= 20 ? 0xFFFFB846 : 0xFF141820;
+            }
+        }
+    }
     g_pContext->UpdateSubresource(g_pBtnTex, 0, nullptr, pxOut, w * 4, 0);
 }
 
@@ -595,13 +632,13 @@ static void PaintAndUploadPanelTexture() {
     const wchar_t* chkZh[4] = {
         L"观察者交互解锁 (国策/科技/外交/事件/GUI)",
         L"拦截杂项弹窗 (欢迎/和平/核弹，保留顶栏)",
-        L"拦截超级事件并静音 (Super Events)",
+        g_Config.muteBlockedSuperEvents.load() ? L"拦截超级事件并静音 (Super Events)" : L"拦截超级事件 (保留声音)",
         L"拦截独立机制窗 (南极/大选/欧盟，手点放行)"
     };
     const wchar_t* chkEn[4] = {
         L"Unlock Observer (Focus/Tech/Dip/GUI)",
         L"Block Misc Popups (Keep Topbar HUD)",
-        L"Block & Mute Super Events (TNO/TFR/RF)",
+        g_Config.muteBlockedSuperEvents.load() ? L"Block & Mute Super Events (TNO/TFR/RF)" : L"Block Super Events (Keep Audio)",
         L"Block Side Panels (Allow Manual Clicks)"
     };
     const wchar_t** chkLbl = en ? chkEn : chkZh;
@@ -655,6 +692,27 @@ static void PaintAndUploadPanelTexture() {
     drawMiniBtn(g_RcQuickFow, fowBuf, g_CachedStatus.fowEnabled, g_CachedStatus.hasFowFlag);
     drawMiniBtn(g_RcQuickHai, haiBuf, g_CachedStatus.humanAiEnabled, g_CachedStatus.hasHumanAiFlag);
 
+    const wchar_t* footer = nullptr;
+    if (g_PanelNotice == WatchNotice::EntryFailed)
+        footer = en ? L"Observer switch failed. Check game state." : L"切换失败，未进入观察者。请确认当前对局状态";
+    else if (g_PanelNotice == WatchNotice::RestoreFailed)
+        footer = en ? L"Control not restored. Click Observer to retry." : L"未能接管原国家，点上方「观察者」重试";
+    else if (g_PanelNotice == WatchNotice::FocusFailed)
+        footer = en ? L"Could not restore the observed nation." : L"未能恢复原观察目标，请重新选择国家";
+    else if (g_PanelNotice == WatchNotice::LostObserver)
+        footer = en ? L"Observer mode ended. Pure Watch stopped." : L"观察者状态已改变，已停止看海";
+    else if (g_HasTnoAction) {
+        const bool hover = g_RcFooter.Contains(localMx, localMy);
+        DrawBox(hdc, g_RcFooter, hover ? RGB(96, 72, 40) : RGB(58, 44, 30), RGB(166, 126, 64));
+        footer = en ? L"Open pending TNO event to choose its option" : L"有待处理的 TNO 事件，点击打开原事件";
+    }
+    if (footer) {
+        DrawTextRect(hdc, g_RcFooter, footer, RGB(255, 202, 128), fSm, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else {
+        DrawTextRect(hdc, g_RcFooter, en ? L"ESC closes this panel or exits Pure Watch" : L"按 ESC 关闭面板或退出纯粹看海",
+            RGB(144, 160, 180), fSm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
     GdiFlush();
 
     const int logoSz = 24 * ds;
@@ -680,7 +738,33 @@ static void PaintAndUploadPanelTexture() {
     g_pContext->UpdateSubresource(g_pPanelTex, 0, nullptr, g_pPanelBits, texW * 4, 0);
 }
 
-static void PaintAndUploadWatchBarTexture() {
+static constexpr UiRect kWatchCaption = { kWatchRcText.x, 4, kWatchRcText.w, kWatchBarH - 8 };
+
+static void DrawWatchCaption(WatchDate date) {
+    wchar_t text[160];
+    if (date.year) {
+        swprintf_s(text, L"%04d.%02d.%02d | %s", date.year, date.month, date.day, g_WatchLossText.c_str());
+    } else {
+        wcscpy_s(text, g_WatchLossText.c_str());
+    }
+    DrawTextRect(g_hWatchDC, kWatchCaption, text, RGB(234, 244, 255),
+        IsEnglishUi() ? g_hFontEnBold : g_hFontZhBold, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    g_LastWatchDate = date;
+}
+
+static void UploadWatchRegion(UiRect rect) {
+    const int ds = g_TexDibScale;
+    const int pitch = kWatchBarW * ds;
+    const UiRect area{rect.x * ds, rect.y * ds, rect.w * ds, rect.h * ds};
+    GdiFlush();
+    ApplyRoundedBorderPremultAlpha(g_pWatchBits, pitch, g_WatchActiveH * ds, 10.0f * ds,
+                                   228, 76, 152, 190, 1.25f * ds, area);
+    D3D11_BOX box{static_cast<UINT>(area.x), static_cast<UINT>(area.y), 0,
+                  static_cast<UINT>(area.x + area.w), static_cast<UINT>(area.y + area.h), 1};
+    g_pContext->UpdateSubresource(g_pWatchTex, 0, &box, g_pWatchBits + area.y * pitch + area.x, pitch * 4, 0);
+}
+
+static void PaintAndUploadWatchBarTexture(WatchDate date) {
     if (!g_pContext || !g_pWatchTex) return;
     const int ds = g_TexDibScale;
     InitGdiSurfaces(ds);
@@ -693,8 +777,9 @@ static void PaintAndUploadWatchBarTexture() {
     HFONT fSm   = en ? g_hFontEnSmall : g_hFontZhSmall;
     HDC hdc = g_hWatchDC;
 
-    bool hasWars = (ws.warringNations > 0 && ws.totalCasualties > 0 && !ws.topNations.empty());
+    bool hasWars = ws.valid && (ws.warringNations > 0 && ws.totalCasualties > 0 && !ws.topNations.empty());
     g_WatchHasWars = hasWars;
+    if (!hasWars) g_WatchListExpanded = false;
     bool showBoard = g_WatchListExpanded && hasWars;
     int shownCount = showBoard ? std::min<int>((int)ws.topNations.size(), 16) : 0;
     int rows = (shownCount + 1) / 2;
@@ -704,7 +789,8 @@ static void PaintAndUploadWatchBarTexture() {
     g_WatchActiveH = activeH;
 
     g_LastBoardTags.clear();
-    for (int i = 0; i < shownCount; ++i) g_LastBoardTags.push_back(ws.topNations[i].tag);
+    for (int i = 0; i < shownCount; ++i)
+        g_LastBoardTags.push_back(ws.topNations[i].present ? ws.topNations[i].tag : 0);
 
     const int texW = kWatchBarW * ds;
     const int activeTexH = activeH * ds;
@@ -715,15 +801,9 @@ static void PaintAndUploadWatchBarTexture() {
         DrawBox(hdc, { 1, 1, kWatchBarW - 2, kWatchBarH - 1 }, RGB(22, 28, 38), RGB(44, 68, 88));
     }
 
-    std::wstring text;
-    if (ws.valid && ws.year >= 1800 && ws.year <= 2500) {
-        wchar_t dateBuf[32];
-        swprintf_s(dateBuf, L"%04d.%02d.%02d", ws.year, ws.month, ws.day);
-        text += dateBuf;
-        text += L" | ";
-    }
-
-    if (hasWars) {
+    if (!ws.valid) {
+        g_WatchLossText = en ? L"Casualty data unavailable" : L"伤亡数据暂不可用";
+    } else if (hasWars) {
         wchar_t casBuf[96];
         if (en) {
             swprintf_s(casBuf, L"%s: %s (%d)",
@@ -731,16 +811,14 @@ static void PaintAndUploadWatchBarTexture() {
                 FormatCasualties(ws.totalCasualties).c_str(), ws.warringNations);
         } else {
             swprintf_s(casBuf, L"%s: %s (%d国)",
-                ws.isCumulative ? L"整局累计伤亡" : L"全球交战伤亡",
+                ws.isCumulative ? L"本局累计伤亡" : L"全球交战伤亡",
                 FormatCasualties(ws.totalCasualties).c_str(), ws.warringNations);
         }
-        text += casBuf;
+        g_WatchLossText = casBuf;
     } else {
-        text += en ? L"World at Peace (Pure Map)" : L"当前世界和平 (极净看海 · 无战事)";
+        g_WatchLossText = en ? L"No recorded losses" : L"暂无伤亡记录";
     }
-
-    DrawTextRect(hdc, kWatchRcText, text.c_str(),
-        RGB(234, 244, 255), fBold, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawWatchCaption(date);
 
     int wx = (LogicalVpW() - kWatchBarW) / 2;
     int lx = g_MouseX - wx;
@@ -829,12 +907,12 @@ static void PaintAndUploadWatchBarTexture() {
             cumHov ? RGB(46, 72, 96) : RGB(26, 36, 48),
             cumHov ? RGB(120, 218, 252) : RGB(62, 88, 114));
         const wchar_t* modeLbl = ws.isCumulative
-            ? (en ? L"Mode: Campaign Total ⇄" : L"模式: 整局累计 ⇄")
+            ? (en ? L"Session total ⇄" : L"本局累计 ⇄")
             : (en ? L"Mode: Active Wars ⇄"    : L"模式: 当前战事 ⇄");
         DrawTextRect(hdc, kWatchRcCumul, modeLbl, RGB(196, 232, 255), fSm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         DrawTextRect(hdc, { 172, kWatchBarH + 4, kWatchBarW - 184, 18 },
-            en ? L"Click any nation row to switch Observer focus" : L"点击任意国家行即可直接切换观察该国",
+            en ? L"Click an active nation to observe it" : L"点击仍在场的国家可切换观察目标",
             RGB(134, 156, 178), fSm, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
         int64_t maxCas = std::max<int64_t>(1, ws.topNations[0].casualties);
@@ -866,8 +944,9 @@ static void PaintAndUploadWatchBarTexture() {
                 fSm, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
             std::wstring wName = Utf8ToWide(n.name);
+            if (!n.present) wName += en ? L" (Inactive)" : L"（已退场）";
             DrawTextRect(hdc, { rx + 32, ry, colW - 102, 20 }, wName.c_str(),
-                rowHov ? RGB(255, 255, 255) : RGB(234, 242, 252),
+                !n.present ? RGB(170, 170, 180) : (rowHov ? RGB(255, 255, 255) : RGB(234, 242, 252)),
                 fSm, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
             std::wstring wCas = FormatCasualties(n.casualties);
@@ -885,11 +964,23 @@ static void PaintAndUploadWatchBarTexture() {
         }
     }
 
-    GdiFlush();
-    ApplyRoundedBorderPremultAlpha(g_pWatchBits, texW, activeTexH, 10.0f * ds, 228, 76, 152, 190, 1.25f * ds);
+    UploadWatchRegion({ 0, 0, kWatchBarW, activeH });
+    g_WatchBarDirty = false;
+}
 
-    D3D11_BOX box = { 0, 0, 0, static_cast<UINT>(texW), static_cast<UINT>(activeTexH), 1 };
-    g_pContext->UpdateSubresource(g_pWatchTex, 0, &box, g_pWatchBits, texW * 4, 0);
+static void UpdateWatchBarTexture() {
+    const auto date = GetWatchDate();
+    const bool timeChanged = HasTimeControls() &&
+        (IsGamePaused() != g_LastWatchPaused || GetGameSpeed() != g_LastWatchSpeed);
+    if (g_WatchBarDirty || timeChanged || GetWarWatchGeneration() != g_LastWatchGen) {
+        PaintAndUploadWatchBarTexture(date);
+    } else if (date != g_LastWatchDate && g_pContext && g_pWatchTex && g_hWatchDC && g_pWatchBits) {
+        // Only the caption changed. Preserve the premultiplied board and button pixels.
+        const COLORREF bg = g_WatchActiveH > kWatchBarH ? RGB(22, 28, 38) : RGB(16, 20, 28);
+        DrawBox(g_hWatchDC, kWatchCaption, bg, bg);
+        DrawWatchCaption(date);
+        UploadWatchRegion(kWatchCaption);
+    }
 }
 
 static void ScreenClientToLogical(HWND msgHwnd, HWND gameHwnd, LPARAM lp, bool isScreenCoords, int& outX, int& outY) {
@@ -945,6 +1036,10 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
         return false;
     }
 
+    if (msg == WM_KEYDOWN && wParam == VK_SPACE && !(lParam & 0x40000000) &&
+        IsPureWatchModeActive() && !IsGamePaused()) {
+        NoteNativePauseKey();
+    }
     if (msg == WM_KEYUP && wParam == VK_ESCAPE && g_EatNextEscUp) {
         g_EatNextEscUp = false;
         return true;
@@ -971,6 +1066,7 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
             if (g_PanelOpen) {
                 g_EatNextEscUp = true;
                 g_PanelOpen = false;
+                g_PanelNotice = WatchNotice::None;
                 g_LastPanelHoverId = 0;
                 g_PanelDirty = true;
                 return true;
@@ -1045,7 +1141,7 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
         const int colX[2] = { 12, 438 };
         for (int idx = 0; idx < static_cast<int>(g_LastBoardTags.size()); ++idx) {
             UiRect rRow = { colX[idx % 2], kWatchBarH + 26 + (idx / 2) * 24, colW, 20 };
-            if (rRow.Contains(lxW, lyW)) { hoverBoardRow = idx; break; }
+            if (g_LastBoardTags[idx] > 0 && rRow.Contains(lxW, lyW)) { hoverBoardRow = idx; break; }
         }
     }
 
@@ -1195,7 +1291,13 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
             int lx = mx - g_PanelX;
             int ly = my - g_PanelY;
 
-            if (g_RcCloseBtn.Contains(lx, ly)) {
+            const bool openTno = g_PanelNotice == WatchNotice::None && g_HasTnoAction && g_RcFooter.Contains(lx, ly);
+            if (!g_RcLangBtn.Contains(lx, ly)) g_PanelNotice = WatchNotice::None;
+            if (openTno) {
+                RequestShowTnoEvent();
+                g_PanelOpen = false;
+                g_LastPanelHoverId = 0;
+            } else if (g_RcCloseBtn.Contains(lx, ly)) {
                 g_PanelOpen = false;
                 g_LastPanelHoverId = 0;
             } else if (g_RcLangBtn.Contains(lx, ly)) {
@@ -1631,6 +1733,7 @@ static HRESULT STDMETHODCALLTYPE Hook_DXGI_Present(IDXGISwapChain* pSwap, UINT S
 
             {
                 std::lock_guard<std::mutex> uiLk(g_UiMutex);
+                SyncNotices(inMatch, watchOn);
                 if (!inMatch) {
                     g_PanelOpen = false;
                     g_WatchListExpanded = false;
@@ -1648,19 +1751,7 @@ static HRESULT STDMETHODCALLTYPE Hook_DXGI_Present(IDXGISwapChain* pSwap, UINT S
                     }
                 }
                 if (drawWatchBar) {
-                    if (HasTimeControls()) {
-                        if (IsGamePaused() != g_LastWatchPaused || GetGameSpeed() != g_LastWatchSpeed) {
-                            g_WatchBarDirty = true;
-                        }
-                    }
-                    auto wsSnap = GetWarWatchSnapshot();
-                    if (wsSnap.generation != g_LastWatchGen) {
-                        g_WatchBarDirty = true;
-                    }
-                    if (g_WatchBarDirty) {
-                        PaintAndUploadWatchBarTexture();
-                        g_WatchBarDirty = false;
-                    }
+                    UpdateWatchBarTexture();
                     watchH = g_WatchActiveH;
                 }
                 if (drawPanel) {

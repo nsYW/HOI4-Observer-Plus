@@ -1,6 +1,7 @@
 #include "hoi4_hooks.h"
 #include "hook_engine.h"
 #include "config.h"
+#include "event_audio.h"
 #include "body_contracts.h"
 #include "hook_util.h"
 #include "compat_shield.h"
@@ -62,7 +63,10 @@ static void**             g_VtUnitsStack        = nullptr;
 static void**             g_VtUnitsStackGroup   = nullptr;
 static void**             g_VtLandCombat        = nullptr;
 static void**             g_VtNavalCombat       = nullptr;
-static std::atomic<uint64_t> g_LastInGameTickMs{ 0 };
+static std::atomic<bool> g_MenuSeen{ false };
+static void* g_CampaignState = nullptr;
+static int32_t g_LastCampaignDate = 0;
+static std::atomic<WatchDate> g_WatchDate{};
 static std::atomic<DWORD>    g_MainThreadId{ 0 };
 
 static ChangePlayerCtorFn      g_FnChangePlayerCtor    = nullptr;
@@ -75,18 +79,27 @@ static constexpr int kNumUnitFloatDefines = 9;
 static float* g_pUnitFloats[kNumUnitFloatDefines] = {};
 static float  g_OrigUnitFloats[kNumUnitFloatDefines] = {};
 static bool   g_SavedOrigUnitFloats = false;
-static bool   g_SavedFowBeforePureWatch = true;
-static bool   g_HasSavedFowBeforePureWatch = false;
-static uint8_t g_SavedShowEventsBeforePureWatch = 1;
-static bool   g_HasSavedShowEventsBeforePureWatch = false;
-static int32_t g_PureWatchAutoObservedTag = 0;
+struct WatchState {
+    int32_t player = 0, observed = 0;
+    uint8_t noGui = 0, events = 0, humanAi = 0, fog = 0;
+    bool paused = false;
+    int speed = 3;
+};
+static WatchState g_BeforeWatch;
+static int32_t g_RetryPlayer = 0;
+static int32_t g_RetryObserved = 0;
+static std::atomic<WatchNotice> g_WatchNotice{ WatchNotice::None };
+static std::atomic<bool> g_PendingTnoEvent{ false };
+static std::atomic<bool> g_RevealTnoEvent{ false };
 static std::atomic<bool>    g_PureWatchMode{ false };
 static std::atomic<int>     g_PendingSetSpeed{ 0 };
 static std::atomic<int32_t> g_PendingObserveTag{ 0 };
+static std::atomic<uint64_t> g_FrameId{ 0 };
 static std::atomic<bool>    g_UnitScaleWasActive{ false };
 static std::atomic<int32_t> g_LastPlayerTagBeforeObs{ 0 };
 static bool                 g_UserManualPausedInWatch = false;
 static uint64_t             g_LastAutoUnpauseMs = 0;
+static std::atomic<uint64_t> g_PauseKeyUntilMs{ 0 };
 
 static std::atomic<bool>    g_SnapInMatch{ false };
 static std::atomic<bool>    g_SnapIsObserver{ false };
@@ -100,11 +113,12 @@ struct CampaignCasRecord {
     int64_t lastActive = 0;
     int64_t archived   = 0;
     std::string lastName;
+    uint64_t lastSeen = 0;
 };
 static std::unordered_map<int32_t, CampaignCasRecord> g_CampaignCasLedger;
 static std::mutex       g_WarWatchMutex;
 static WarWatchSnapshot g_WarWatchSnap;
-static uint32_t         g_WarWatchGen = 0;
+static std::atomic<uint32_t> g_WarWatchGen{ 0 };
 static uint64_t         g_LastWarScanMs = 0;
 
 struct DynamicOffsets {
@@ -253,6 +267,8 @@ struct CachedWinMeta {
     void*       guiWinPtr     = nullptr;
     WinCategory category      = WinCategory::IndependentPanel;
     int         customRule    = 0;
+    uint32_t    ruleGeneration = 0;
+    bool        tnoEvent      = false;
     bool        hasName       = false;
     bool        isVisible     = false;
     bool        suppressed    = false;
@@ -360,10 +376,8 @@ static WinCategory ClassifyWindow(const char* keyLow, const char* winLow, const 
     return WinCategory::IndependentPanel;
 }
 
-static bool IsSuperEventAudioName(const char* raw, size_t len) {
-    if (!raw || len == 0) return false;
-    char low[260];
-    CopyToLower(raw, len, low, sizeof(low));
+static bool IsSuperEventAudioName(const char* low) {
+    if (FindTfrAudio(low)) return true;
     static const char* kAudioKeys[] = {
         "super_event", "superevent", "spevnt", "sp_event",
         "tno_se_", "tfr_se_", "super_", "_se_"
@@ -371,7 +385,28 @@ static bool IsSuperEventAudioName(const char* raw, size_t len) {
     for (const char* kw : kAudioKeys) {
         if (std::strstr(low, kw) != nullptr) return true;
     }
-    return (len >= 3 && std::strncmp(low, "se_", 3) == 0);
+    return std::strncmp(low, "se_", 3) == 0;
+}
+
+static int CheckAudioRule(const char* low) {
+    if (!HasCustomSguiRules()) return 0;
+    const char* key = nullptr;
+    const char* window = nullptr;
+    char candidate[288]{};
+    if (std::strncmp(low, "tno_se_", 7) == 0) {
+        key = "tno_super_events";
+        window = "tno_sg_super_event";
+    } else if (const auto* link = FindTfrAudio(low)) {
+        key = link->gui;
+        window = link->alias;
+    } else if (std::strncmp(low, "tfr_se_", 7) == 0) {
+        _snprintf_s(candidate, sizeof(candidate), _TRUNCATE, "%s_super_event", low + 7);
+        window = candidate;
+    }
+    const int direct = CheckCustomSguiRule(low, nullptr);
+    const int linked = (window || key) ? CheckCustomSguiRule(key, window) : 0;
+    if (direct > 0 || linked > 0) return 1;
+    return direct < 0 || linked < 0 ? -1 : 0;
 }
 
 static bool SafeIsInGameIdlerActive() {
@@ -387,7 +422,13 @@ static bool SafeIsInGameIdlerActive() {
 }
 
 bool IsInActualMatch() {
-    return g_SnapInMatch.load(std::memory_order_relaxed);
+    if (!g_SnapInMatch.load(std::memory_order_relaxed)) return false;
+    // The game can stop updating scripted windows altogether in the lobby.
+    if (!SafeIsInGameIdlerActive()) {
+        g_MenuSeen.store(true);
+        return false;
+    }
+    return !g_MenuSeen.load();
 }
 
 static bool SafeReadGameStateTags(int32_t& outPlayerTag, int32_t& outObservedTag) {
@@ -596,74 +637,14 @@ static void SafeSetGameSpeedMainThread(int speed1to5) {
     }
 }
 
-static void ApplyPureWatchMode(bool enable) {
-    g_PureWatchMode.store(enable, std::memory_order_relaxed);
-    g_UserManualPausedInWatch = false;
-    bool useMapOnlyRender = g_DetourGuiRenderRec.installed && g_Off.contractMapIconScale;
-    if (g_pbNoGui) {
-        *g_pbNoGui = (enable && !useMapOnlyRender) ? 1 : 0;
-    }
+static bool SwitchAndVerify(int32_t player, int32_t observed) {
+    if (!SafeExecuteObserverToggle(player, observed)) return false;
+    int32_t p = 0, o = 0;
+    if (!SafeReadGameStateTags(p, o)) return false;
+    return player > 0 ? p == player : (p <= 0 && o == observed);
+}
 
-    if (g_pbShowEvents) {
-        if (enable) {
-            if (!g_HasSavedShowEventsBeforePureWatch) {
-                g_SavedShowEventsBeforePureWatch = *g_pbShowEvents;
-                g_HasSavedShowEventsBeforePureWatch = true;
-            }
-            *g_pbShowEvents = 0;
-        } else if (g_HasSavedShowEventsBeforePureWatch) {
-            *g_pbShowEvents = g_SavedShowEventsBeforePureWatch;
-            g_HasSavedShowEventsBeforePureWatch = false;
-        }
-    }
-
-    if (enable) {
-        int32_t pTag = 0, oTag = 0;
-        if (g_Off.contractObserveSwitch && SafeReadGameStateTags(pTag, oTag) && pTag > 0) {
-            g_LastPlayerTagBeforeObs.store(pTag, std::memory_order_relaxed);
-            if (SafeExecuteObserverToggle(0, pTag)) {
-                g_PureWatchAutoObservedTag = pTag;
-                if (g_pbShowEvents) *g_pbShowEvents = 0;
-                Log("Pure Watch Mode auto-switched Player (#%d) -> Observer.", pTag);
-            }
-        } else {
-            g_PureWatchAutoObservedTag = 0;
-        }
-    } else if (g_PureWatchAutoObservedTag > 0) {
-        int32_t restoreTag = g_PureWatchAutoObservedTag;
-        g_PureWatchAutoObservedTag = 0;
-        if (SafeIsInGameIdlerActive() && g_Off.contractObserveSwitch) {
-            int32_t pTag = 0, oTag = 0;
-            if (SafeReadGameStateTags(pTag, oTag) && pTag <= 0) {
-                if (SafeExecuteObserverToggle(restoreTag, 0)) {
-                    if (g_pbShowEvents) *g_pbShowEvents = 1;
-                    if (g_pbHumanAI && *g_pbHumanAI != 0) *g_pbHumanAI = 0;
-                    Log("Pure Watch Mode exited -> restored Player (#%d), g_bShowEvents=1, human_ai=0.", restoreTag);
-                }
-            }
-        }
-    }
-
-    if (g_pbFow) {
-        if (enable) {
-            if (!g_HasSavedFowBeforePureWatch) {
-                g_SavedFowBeforePureWatch = (*g_pbFow != 0);
-                g_HasSavedFowBeforePureWatch = true;
-            }
-            if (*g_pbFow != 0) {
-                *g_pbFow = 0;
-                SafeRefreshFowMap();
-            }
-        } else if (g_HasSavedFowBeforePureWatch) {
-            uint8_t restoreVal = g_SavedFowBeforePureWatch ? 1 : 0;
-            g_HasSavedFowBeforePureWatch = false;
-            if (*g_pbFow != restoreVal) {
-                *g_pbFow = restoreVal;
-                SafeRefreshFowMap();
-            }
-        }
-    }
-
+static void ApplyUnitBoost(bool enable) {
     if (g_Off.contractUnitBoost) {
         if (!g_SavedOrigUnitFloats) {
             for (int i = 0; i < kNumUnitFloatDefines; ++i) {
@@ -677,9 +658,92 @@ static void ApplyPureWatchMode(bool enable) {
             *g_pUnitFloats[i] = enable ? (g_OrigUnitFloats[i] * kMult[i]) : g_OrigUnitFloats[i];
         }
     }
-    Log("Pure Watch Mode -> %d (mapOnly=%d fow=%d unitBoost=%d counterScale=%d%%)",
-        (int)enable, (int)useMapOnlyRender, g_pbFow ? (int)(*g_pbFow) : -1,
-        (int)g_Off.contractUnitBoost, GetEffectiveUnitCounterScalePct());
+    if (!enable) g_SavedOrigUnitFloats = false;
+}
+
+static void RestoreFlags(const WatchState& before, bool sameCampaign) {
+    if (g_pbNoGui) *g_pbNoGui = before.noGui;
+    if (g_pbShowEvents) *g_pbShowEvents = before.events;
+    if (sameCampaign && g_pbHumanAI) *g_pbHumanAI = before.humanAi;
+    if (g_pbFow && *g_pbFow != before.fog) {
+        *g_pbFow = before.fog;
+        if (sameCampaign) SafeRefreshFowMap();
+    }
+    if (sameCampaign && HasTimeControls()) {
+        if (SafeReadGameSpeedMainThread() != before.speed) SafeSetGameSpeedMainThread(before.speed);
+        if (SafeIsGamePausedMainThread() != before.paused) SafeSetGamePausedMainThread(before.paused);
+    }
+}
+
+static bool TryEnterWatch() {
+    WatchState before;
+    const bool mapOnly = g_DetourGuiRenderRec.installed && g_Off.contractMapIconScale;
+    if ((!mapOnly && !g_pbNoGui) || !SafeReadGameStateTags(before.player, before.observed)) {
+        Log("Pure Watch unavailable: cannot read country or control HUD.");
+        return false;
+    }
+    before.noGui = g_pbNoGui ? *g_pbNoGui : 0;
+    before.events = g_pbShowEvents ? *g_pbShowEvents : 0;
+    before.humanAi = g_pbHumanAI ? *g_pbHumanAI : 0;
+    before.fog = g_pbFow ? *g_pbFow : 0;
+    before.paused = SafeIsGamePausedMainThread();
+    before.speed = SafeReadGameSpeedMainThread();
+
+    if (before.player > 0 && !SwitchAndVerify(0, before.player)) {
+        int32_t p = 0, o = 0;
+        if (SafeReadGameStateTags(p, o) && p <= 0 && !SwitchAndVerify(before.player, 0)) {
+            g_BeforeWatch = before;
+            g_RetryPlayer = before.player;
+            g_RetryObserved = o;
+            g_WatchNotice.store(WatchNotice::RestoreFailed);
+        }
+        RestoreFlags(before, true);
+        Log("Pure Watch cancelled: observer switch failed for #%d.", before.player);
+        return false;
+    }
+
+    g_BeforeWatch = before;
+    g_RetryPlayer = 0;
+    if (before.player > 0) g_LastPlayerTagBeforeObs.store(before.player);
+    g_UserManualPausedInWatch = false;
+    g_LastAutoUnpauseMs = 0;
+    g_PauseKeyUntilMs.store(0);
+    if (g_pbNoGui) *g_pbNoGui = mapOnly ? 0 : 1;
+    if (g_pbShowEvents) *g_pbShowEvents = 0;
+    if (g_pbFow && *g_pbFow) {
+        *g_pbFow = 0;
+        SafeRefreshFowMap();
+    }
+    ApplyUnitBoost(true);
+    g_LastWarScanMs = 0;
+    g_WatchNotice.store(WatchNotice::None);
+    g_PureWatchMode.store(true);
+    Log("Pure Watch entered (player=%d focus=%d mapOnly=%d).", before.player, before.observed, (int)mapOnly);
+    return true;
+}
+
+static void LeaveWatch(bool sameCampaign) {
+    if (!g_PureWatchMode.exchange(false)) return;
+    g_UserManualPausedInWatch = false;
+    ApplyUnitBoost(false);
+    const auto& before = g_BeforeWatch;
+    if (sameCampaign) {
+        int32_t p = 0, o = 0;
+        const bool known = SafeReadGameStateTags(p, o);
+        // Never seize a country if the game/user has already taken control.
+        if (before.player > 0 && (!known || (p <= 0 && !SwitchAndVerify(before.player, 0)))) {
+            g_RetryPlayer = before.player;
+            g_RetryObserved = o;
+            g_WatchNotice.store(WatchNotice::RestoreFailed);
+            Log("Pure Watch exited, could not restore #%d. Retry from the mode badge.", before.player);
+        } else if (known && before.player <= 0 && p <= 0 && o != before.observed &&
+                   !SwitchAndVerify(0, before.observed)) {
+            g_WatchNotice.store(WatchNotice::FocusFailed);
+            Log("Pure Watch exited, could not restore observer focus #%d.", before.observed);
+        }
+    }
+    RestoreFlags(before, sameCampaign);
+    Log("Pure Watch exited (sameCampaign=%d).", (int)sameCampaign);
 }
 
 static uint8_t* SafeGetMapIconsContainerNode() {
@@ -754,6 +818,95 @@ static void SafeApplyUnitCounterScales(float targetScale, bool forceRestore) {
     }
 }
 
+static void PublishStats(WarWatchSnapshot snap) {
+    std::lock_guard<std::mutex> lock(g_WarWatchMutex);
+    snap.generation = g_WarWatchGen.load(std::memory_order_relaxed) + 1;
+    g_WarWatchSnap = std::move(snap);
+    g_WarWatchGen.store(g_WarWatchSnap.generation, std::memory_order_release);
+}
+
+static void ResetCampaign() {
+    // Main thread only. Never execute an old country or time command in a new game.
+    g_SnapInMatch.store(false);
+    LeaveWatch(false);
+    g_CampaignState = nullptr;
+    g_LastCampaignDate = 0;
+    g_WatchDate.store({}, std::memory_order_relaxed);
+    g_BeforeWatch = {};
+    g_RetryPlayer = g_RetryObserved = 0;
+    g_WatchNotice.store(WatchNotice::None);
+    g_PendingTnoEvent.store(false);
+    g_RevealTnoEvent.store(false);
+    g_SnapIsObserver.store(false);
+    g_SnapCanSwitchToPlayer.store(false);
+    g_SnapIsPaused.store(false);
+    g_SnapGameSpeed.store(3);
+    g_FrameIsObserver.store(false);
+    g_FrameObsTag.store(0);
+    g_LastPlayerTagBeforeObs.store(0);
+    g_WasInObserverLastFrame = false;
+    g_LastObservedTagForManual = 0;
+    g_UnitScaleWasActive.store(false);
+    g_PendingFlagMask.store(0);
+    g_PendingSetSpeed.store(0);
+    g_PendingObserveTag.store(0);
+    g_PendingForceRefresh.store(false);
+    g_PanelGraceUnpausedRemMs.store(0);
+    g_MiscOpenerGraceUnpausedRemMs.store(0);
+    g_FrameWithinPanelGrace = g_FrameWithinMiscOpenerGrace = false;
+    AcquireSRWLockExclusive(&g_ForcedCmdLock);
+    for (auto& slot : g_ForcedCmdSlots) slot = {};
+    ReleaseSRWLockExclusive(&g_ForcedCmdLock);
+    g_WinPtrCache.clear();
+    ClearUserOpenedWindows();
+    g_CampaignCasLedger.clear();
+    g_LastWarScanMs = 0;
+    PublishStats({});
+}
+
+static int32_t ReadCampaignDate(void* state) {
+    if (!state || !g_Off.gsCurrentDate || g_Off.gsCurrentDate >= 0x4000) return 0;
+    int32_t date = 0;
+    return eng::abi::SafeReadPod(reinterpret_cast<uintptr_t>(state) + g_Off.gsCurrentDate, date) ? date : 0;
+}
+
+static WatchDate DecodeParadoxDate(int32_t rawHours) {
+    if (rawHours <= 0) return {};
+    const int days = rawHours / 24;
+    const int year = days / 365 - 5000;
+    if (year < 1800 || year > 2500) return {};
+    int remaining = days % 365;
+    static constexpr int monthDays[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    uint8_t month = 1;
+    for (int length : monthDays) {
+        if (remaining < length) break;
+        remaining -= length;
+        ++month;
+    }
+    return { static_cast<uint16_t>(year), month, static_cast<uint8_t>(remaining + 1) };
+}
+
+static bool SyncCampaign() {
+    const bool menu = g_MenuSeen.exchange(false);
+    void* state = nullptr;
+    if (SafeIsInGameIdlerActive() && g_ppGameState) {
+        eng::abi::SafeReadPod(reinterpret_cast<uintptr_t>(g_ppGameState), state);
+    }
+    const int32_t date = ReadCampaignDate(state);
+    if (g_CampaignState && (menu || state != g_CampaignState || (date > 0 && date < g_LastCampaignDate))) {
+        ResetCampaign();
+    }
+    if (!state) return false;
+    g_CampaignState = state;
+    // Calendar updates follow the game clock, independently of casualty sampling.
+    if (date > 0) {
+        if (date / 24 != g_LastCampaignDate / 24)
+            g_WatchDate.store(DecodeParadoxDate(date), std::memory_order_relaxed);
+        g_LastCampaignDate = date;
+    }
+    return true;
+}
+
 static void __fastcall Hook_CGui_RenderRecursive(
     void* pGui, void* pPos, void* pRoot, void* pClip,
     void* pBatch, void* pHit1, void* pHit2, float scale)
@@ -761,30 +914,21 @@ static void __fastcall Hook_CGui_RenderRecursive(
     static thread_local int t_RenderDepth = 0;
     auto orig = reinterpret_cast<GuiRenderRecursiveFn>(g_DetourGuiRenderRec.trampoline);
 
-    bool pureWatch = g_PureWatchMode.load(std::memory_order_relaxed);
-    if (t_RenderDepth > 0 || (!pureWatch && !g_UnitScaleWasActive.load(std::memory_order_relaxed))) {
+    if (t_RenderDepth > 0) {
         orig(pGui, pPos, pRoot, pClip, pBatch, pHit1, pHit2, scale);
         return;
     }
-
     struct DepthGuard {
         DepthGuard() { ++t_RenderDepth; }
         ~DepthGuard() { --t_RenderDepth; }
     } depthGuard;
 
-    if (!SafeIsInGameIdlerActive()) {
-        g_SnapInMatch.store(false, std::memory_order_relaxed);
-        g_FrameIsObserver.store(false, std::memory_order_relaxed);
-        g_FrameObsTag.store(0, std::memory_order_relaxed);
-        g_LastPlayerTagBeforeObs.store(0, std::memory_order_relaxed);
-        g_UnitScaleWasActive.store(false, std::memory_order_relaxed);
-        if (GetCurrentThreadId() == g_MainThreadId.load(std::memory_order_relaxed)) {
-            if (pureWatch) ApplyPureWatchMode(false);
-            g_WinPtrCache.clear();
-            g_CampaignCasLedger.clear();
-        } else if (pureWatch) {
-            RequestEngineFlagAction(EngineFlagAction::ExitPureWatchMode);
-        }
+    if (g_SnapInMatch.load() && !SafeIsInGameIdlerActive()) {
+        if (GetCurrentThreadId() == g_MainThreadId.load()) ResetCampaign();
+        else g_MenuSeen.store(true);
+    }
+    const bool pureWatch = g_PureWatchMode.load();
+    if (!g_SnapInMatch.load() || g_MenuSeen.load() || (!pureWatch && !g_UnitScaleWasActive.load())) {
         orig(pGui, pPos, pRoot, pClip, pBatch, pHit1, pHit2, scale);
         return;
     }
@@ -795,7 +939,15 @@ static void __fastcall Hook_CGui_RenderRecursive(
             int effPct = GetEffectiveUnitCounterScalePct();
             float targetScale = static_cast<float>(effPct) / 100.0f;
             if (std::fabs(targetScale - 1.0f) > 0.01f) {
-                SafeApplyUnitCounterScales(targetScale, false);
+                // The GUI root can be drawn more than once in the same update.
+                static thread_local uint64_t lastFrame = 0;
+                static thread_local int lastPct = 0;
+                const auto frame = g_FrameId.load(std::memory_order_relaxed);
+                if (frame != lastFrame || effPct != lastPct || !g_UnitScaleWasActive.load()) {
+                    SafeApplyUnitCounterScales(targetScale, false);
+                    lastFrame = frame;
+                    lastPct = effPct;
+                }
                 g_UnitScaleWasActive.store(true, std::memory_order_relaxed);
             } else if (g_UnitScaleWasActive.load(std::memory_order_relaxed)) {
                 SafeApplyUnitCounterScales(1.0f, true);
@@ -815,40 +967,18 @@ static void __fastcall Hook_CGui_RenderRecursive(
     orig(pGui, pPos, effectiveRoot, pClip, pBatch, pHit1, pHit2, scale);
 }
 
-static void DecodeParadoxDate(int32_t rawHours, int& y, int& m, int& d) {
-    if (rawHours <= 0) { y = 1936; m = 1; d = 1; return; }
-    int totalDays = rawHours / 24;
-    y = (totalDays / 365) - 5000;
-    int dayOfYear = totalDays % 365;
-    static const int kMonthDays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    m = 1;
-    for (int i = 0; i < 12; ++i) {
-        if (dayOfYear < kMonthDays[i]) {
-            m = i + 1;
-            d = dayOfYear + 1;
-            return;
-        }
-        dayOfYear -= kMonthDays[i];
-    }
-    m = 12; d = 31;
-}
-
 struct RawCountryCas {
     int32_t tag = 0;
     void*   countryPtr = nullptr;
     int64_t activeCas = 0;
 };
 
-static int SafeCollectAllCountryCasPod(int32_t& outDateRaw, RawCountryCas* outBuf, int maxCount) {
-    outDateRaw = 0;
+static int SafeCollectAllCountryCasPod(RawCountryCas* outBuf, int maxCount) {
     int n = 0;
     if (!g_ppGameState || !g_Off.contractWarStats) return 0;
     __try {
         auto* gs = reinterpret_cast<uint8_t*>(*g_ppGameState);
         if (!gs) return 0;
-        if (g_Off.gsCurrentDate > 0) {
-            outDateRaw = *reinterpret_cast<int32_t*>(gs + g_Off.gsCurrentDate);
-        }
         auto** countries = *reinterpret_cast<uint8_t***>(gs + g_Off.gsCountriesArr);
         int32_t count = *reinterpret_cast<int32_t*>(gs + g_Off.gsCountriesArr + 0x0C);
         if (!countries || count <= 0 || count > 2048) return 0;
@@ -859,7 +989,7 @@ static int SafeCollectAllCountryCasPod(int32_t& outDateRaw, RawCountryCas* outBu
             void* pDip = *reinterpret_cast<void**>(pCountry + g_Off.countryDiplomacy);
             if (!pDip) continue;
             int64_t cas = g_FnDipGetCasualties(pDip);
-            if (cas < 0 || cas > 5000000000LL) cas = 0;
+            if (cas < 0 || cas > 5000000000LL) return 0;
             int32_t tag = *reinterpret_cast<int32_t*>(pCountry + 0x08);
             if (tag <= 0) tag = i + 1;
             outBuf[n++] = { tag, pCountry, cas };
@@ -871,24 +1001,28 @@ static int SafeCollectAllCountryCasPod(int32_t& outDateRaw, RawCountryCas* outBu
 }
 
 static void RefreshWarWatchStatsOnMainThread() {
-    if (!g_PureWatchMode.load(std::memory_order_relaxed) || !g_Off.contractWarStats) return;
+    if (!g_Off.contractWarStats) return;
+    const bool watching = g_PureWatchMode.load(std::memory_order_relaxed);
     uint64_t now = GetTickCount64();
-    if (now - g_LastWarScanMs < 1000) return;
+    if (g_LastWarScanMs && now - g_LastWarScanMs < 1000) return;
     g_LastWarScanMs = now;
 
     static RawCountryCas s_RawBuf[2048];
-    int32_t rawDate = 0;
-    int cnt = SafeCollectAllCountryCasPod(rawDate, s_RawBuf, 2048);
+    int cnt = SafeCollectAllCountryCasPod(s_RawBuf, 2048);
 
+    if (cnt <= 0) {
+        if (watching) PublishStats({});
+        return;
+    }
     const bool useCumulative = g_Config.cumulativeCasualties.load(std::memory_order_relaxed);
     WarWatchSnapshot snap;
     snap.valid = true;
     snap.isCumulative = useCumulative;
-    DecodeParadoxDate(rawDate, snap.year, snap.month, snap.day);
 
     std::vector<NationCasualtyEntry> entries;
-    entries.reserve(64);
+    if (watching) entries.reserve(64);
 
+    const auto scan = g_FrameId.load(std::memory_order_relaxed);
     for (int i = 0; i < cnt; ++i) {
         const auto& r = s_RawBuf[i];
         auto& rec = g_CampaignCasLedger[r.tag];
@@ -897,24 +1031,30 @@ static void RefreshWarWatchStatsOnMainThread() {
             rec.archived += (rec.lastActive - r.activeCas);
         }
         rec.lastActive = r.activeCas;
+        rec.lastSeen = scan;
 
-        int64_t displayCas = useCumulative ? (rec.archived + r.activeCas) : r.activeCas;
-        if (displayCas <= 0) continue;
-
-        char nameBuf[256] = {};
-        size_t nameLen = 0;
-        if (SafeReadCStringBytes(reinterpret_cast<uint8_t*>(r.countryPtr) + 0x10, nameBuf, sizeof(nameBuf), &nameLen)) {
-            rec.lastName.assign(nameBuf, nameLen);
+        if (r.activeCas > 0 && (watching || rec.lastName.empty())) {
+            char nameBuf[256] = {};
+            size_t nameLen = 0;
+            if (SafeReadCStringBytes(reinterpret_cast<uint8_t*>(r.countryPtr) + 0x10, nameBuf, sizeof(nameBuf), &nameLen)) {
+                rec.lastName.assign(nameBuf, nameLen);
+            }
         }
-        if (rec.lastName.empty()) continue;
-
-        snap.totalCasualties += displayCas;
-        ++snap.warringNations;
-        entries.push_back({ r.tag, rec.lastName, displayCas });
     }
 
-    std::sort(entries.begin(), entries.end(),
-        [](const NationCasualtyEntry& a, const NationCasualtyEntry& b) { return a.casualties > b.casualties; });
+    if (!watching) return;
+    for (const auto& [tag, rec] : g_CampaignCasLedger) {
+        const bool present = rec.lastSeen == scan;
+        if (!present && !useCumulative) continue;
+        const int64_t displayCas = rec.lastActive + (useCumulative ? rec.archived : 0);
+        if (displayCas <= 0) continue;
+        snap.totalCasualties += displayCas;
+        ++snap.warringNations;
+        entries.push_back({ tag, rec.lastName.empty() ? "#" + std::to_string(tag) : rec.lastName, displayCas, present });
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+        return a.casualties == b.casualties ? a.tag < b.tag : a.casualties > b.casualties;
+    });
     if (entries.size() > 16) entries.resize(16);
 
     std::unordered_map<std::string, int> nameCounts;
@@ -928,17 +1068,37 @@ static void RefreshWarWatchStatsOnMainThread() {
     }
 
     snap.topNations = std::move(entries);
-    snap.generation = ++g_WarWatchGen;
-
-    std::lock_guard<std::mutex> lk(g_WarWatchMutex);
-    g_WarWatchSnap = std::move(snap);
+    PublishStats(std::move(snap));
 }
 
-static void ProcessPendingMainThreadFlags() {
-    uint32_t mask = g_PendingFlagMask.exchange(0, std::memory_order_relaxed);
-    int reqSpeed = g_PendingSetSpeed.exchange(0, std::memory_order_relaxed);
-    int32_t reqObsTag = g_PendingObserveTag.exchange(0, std::memory_order_relaxed);
-    if (mask == 0 && reqSpeed == 0 && reqObsTag == 0) return;
+// Return true when this tick restored flags and must not apply automatic overrides.
+static bool ProcessPendingMainThreadFlags() {
+    const uint32_t mask = g_PendingFlagMask.exchange(0);
+    const int reqSpeed = g_PendingSetSpeed.exchange(0);
+    const int32_t reqObsTag = g_PendingObserveTag.exchange(0);
+    auto requested = [mask](EngineFlagAction action) {
+        return (mask & (1u << static_cast<int>(action))) != 0;
+    };
+    if (g_PureWatchMode.load()) {
+        int32_t p = 0, o = 0;
+        if (!SafeReadGameStateTags(p, o) || p > 0) {
+            LeaveWatch(true);
+            if (!g_RetryPlayer) g_WatchNotice.store(WatchNotice::LostObserver);
+            return true;
+        }
+    }
+    if (requested(EngineFlagAction::ExitPureWatchMode)) {
+        LeaveWatch(true);
+        return true;
+    }
+    if (requested(EngineFlagAction::EnterPureWatchMode) && !g_PureWatchMode.load()) {
+        if (!TryEnterWatch()) {
+            if (!g_RetryPlayer) g_WatchNotice.store(WatchNotice::EntryFailed);
+            return true;
+        }
+        return false;
+    }
+    if (mask == 0 && reqSpeed == 0 && reqObsTag == 0) return false;
 
     auto flip = [](volatile uint8_t* p, const char* name) {
         if (!p) return;
@@ -946,12 +1106,12 @@ static void ProcessPendingMainThreadFlags() {
         Log("Toggled %s -> %u", name, (unsigned)*p);
     };
 
-    if (mask & (1u << (int)EngineFlagAction::ToggleHumanAi)) flip(g_pbHumanAI, "human_ai");
-    if (mask & (1u << (int)EngineFlagAction::ToggleFow)) {
+    if (requested(EngineFlagAction::ToggleHumanAi)) flip(g_pbHumanAI, "human_ai");
+    if (requested(EngineFlagAction::ToggleFow)) {
         flip(g_pbFow, "fow");
         SafeRefreshFowMap();
     }
-    if (mask & (1u << (int)EngineFlagAction::TogglePause)) {
+    if (requested(EngineFlagAction::TogglePause)) {
         bool nowPaused = SafeIsGamePausedMainThread();
         SafeSetGamePausedMainThread(!nowPaused);
         if (g_PureWatchMode.load(std::memory_order_relaxed)) {
@@ -961,47 +1121,41 @@ static void ProcessPendingMainThreadFlags() {
     if (reqSpeed >= 1 && reqSpeed <= 5) {
         SafeSetGameSpeedMainThread(reqSpeed);
     }
-    if (reqObsTag > 0 && g_Off.contractObserveSwitch) {
-        if (SafeExecuteObserverToggle(0, reqObsTag)) {
-            if (g_pbShowEvents && (!g_Config.allowEventsInObserver.load(std::memory_order_relaxed) ||
-                                   g_PureWatchMode.load(std::memory_order_relaxed))) {
-                *g_pbShowEvents = 0;
-            }
+    if (reqObsTag > 0 && g_PureWatchMode.load() && g_Off.contractObserveSwitch) {
+        if (SwitchAndVerify(0, reqObsTag)) {
             Log("Leaderboard click -> observing Country #%d.", reqObsTag);
         }
     }
-    if (mask & (1u << (int)EngineFlagAction::ExitPureWatchMode)) {
-        if (g_PureWatchMode.load(std::memory_order_relaxed)) {
-            ApplyPureWatchMode(false);
-        }
-    } else if (mask & (1u << (int)EngineFlagAction::EnterPureWatchMode)) {
-        if (!g_PureWatchMode.load(std::memory_order_relaxed)) {
-            ApplyPureWatchMode(true);
-            g_LastWarScanMs = 0;
-        }
-    }
-    if (mask & (1u << (int)EngineFlagAction::ToggleObserverMode)) {
+    if (requested(EngineFlagAction::ToggleObserverMode) && !g_PureWatchMode.load()) {
         int32_t pTag = 0, oTag = 0;
-        if (SafeReadGameStateTags(pTag, oTag)) {
-            if (pTag > 0) {
-                g_LastPlayerTagBeforeObs.store(pTag, std::memory_order_relaxed);
-                if (SafeExecuteObserverToggle(0, pTag)) {
-                    if (g_pbShowEvents && !g_Config.allowEventsInObserver.load()) {
-                        *g_pbShowEvents = 0;
-                    }
-                    Log("Switched Player (#%d) -> Observer mode cleanly.", pTag);
-                }
+        if (!SafeReadGameStateTags(pTag, oTag)) return false;
+        if (pTag > 0) {
+            if (SwitchAndVerify(0, pTag)) {
+                g_LastPlayerTagBeforeObs.store(pTag);
+                Log("Switched Player (#%d) -> Observer.", pTag);
             } else {
-                int32_t target = (oTag > 0) ? oTag : g_LastPlayerTagBeforeObs.load(std::memory_order_relaxed);
-                if (target > 0 && SafeExecuteObserverToggle(target, 0)) {
-                    if (g_pbShowEvents) *g_pbShowEvents = 1;
-
-                    if (g_pbHumanAI && *g_pbHumanAI != 0) *g_pbHumanAI = 0;
-                    Log("Switched Observer -> Player (#%d), restored g_bShowEvents=1 & human_ai=0.", target);
+                g_WatchNotice.store(WatchNotice::EntryFailed);
+                return true;
+            }
+        } else {
+            const bool retry = g_RetryPlayer > 0 && g_RetryObserved == oTag;
+            const int32_t target = retry ? g_RetryPlayer : (oTag > 0 ? oTag : g_LastPlayerTagBeforeObs.load());
+            if (target > 0 && SwitchAndVerify(target, 0)) {
+                g_RetryPlayer = 0;
+                if (retry) {
+                    if (g_pbShowEvents) *g_pbShowEvents = g_BeforeWatch.events;
+                    if (g_pbHumanAI) *g_pbHumanAI = g_BeforeWatch.humanAi;
+                    return true;
                 }
+                if (g_pbShowEvents && g_Config.autoFixPlayAsObservedEvents.load()) *g_pbShowEvents = 1;
+                if (g_pbHumanAI) *g_pbHumanAI = 0;
+                Log("Switched Observer -> Player (#%d).", target);
+            } else {
+                g_WatchNotice.store(WatchNotice::RestoreFailed);
             }
         }
     }
+    return false;
 }
 
 static void __fastcall Hook_CScriptedWindowManager_Update(void* pMgr) {
@@ -1010,19 +1164,28 @@ static void __fastcall Hook_CScriptedWindowManager_Update(void* pMgr) {
     uint64_t deltaMs = (g_PrevTickMs > 0 && nowMs >= g_PrevTickMs && (nowMs - g_PrevTickMs) < 5000ULL)
         ? (nowMs - g_PrevTickMs) : 16ULL;
     g_PrevTickMs = nowMs;
-    g_LastInGameTickMs.store(nowMs, std::memory_order_relaxed);
+    g_FrameId.fetch_add(1, std::memory_order_relaxed);
+    auto orig = reinterpret_cast<ScriptedWinMgrUpdateFn>(g_VtMgrUpdate.origFn);
+    const bool actualMatch = SyncCampaign();
+    if (!actualMatch) {
+        orig(pMgr);
+        return;
+    }
+    const bool restored = ProcessPendingMainThreadFlags();
+    bool isPaused = SafeIsGamePausedMainThread();
+    const int gameSpeed = SafeReadGameSpeedMainThread();
 
-    ProcessPendingMainThreadFlags();
-
-    const bool actualMatch = SafeIsInGameIdlerActive();
-    const bool isPaused    = actualMatch ? SafeIsGamePausedMainThread() : false;
-    const int  gameSpeed   = actualMatch ? SafeReadGameSpeedMainThread() : 3;
-
-    if (actualMatch && g_PureWatchMode.load(std::memory_order_relaxed) &&
+    const bool watching = g_PureWatchMode.load(std::memory_order_relaxed);
+    if (watching && isPaused != g_SnapIsPaused.load()) {
+        if (!isPaused) g_UserManualPausedInWatch = false;
+        else if (nowMs <= g_PauseKeyUntilMs.exchange(0)) g_UserManualPausedInWatch = true;
+    }
+    if (watching &&
         g_Config.autoUnpausePureWatch.load(std::memory_order_relaxed) &&
         isPaused && !g_UserManualPausedInWatch && (nowMs - g_LastAutoUnpauseMs >= 200ULL)) {
         SafeSetGamePausedMainThread(false);
         g_LastAutoUnpauseMs = nowMs;
+        isPaused = SafeIsGamePausedMainThread();
     }
 
     if (!isPaused) {
@@ -1044,6 +1207,7 @@ static void __fastcall Hook_CScriptedWindowManager_Update(void* pMgr) {
     bool hasGs = SafeReadGameStateTags(playerTag, obsTag);
     bool isObserver = hasGs && (playerTag <= 0);
     if (hasGs && playerTag > 0) {
+        g_RetryPlayer = 0;
         g_LastPlayerTagBeforeObs.store(playerTag, std::memory_order_relaxed);
     }
 
@@ -1064,30 +1228,28 @@ static void __fastcall Hook_CScriptedWindowManager_Update(void* pMgr) {
     if (obsTag != g_LastObservedTagForManual) {
         g_LastObservedTagForManual = obsTag;
         ClearUserOpenedWindows();
+        g_RevealTnoEvent.store(false);
+        g_PendingTnoEvent.store(false);
     }
 
-    if (isObserver && !g_WasInObserverLastFrame && g_Config.autoDisableFowInObserver.load()) {
+    if (!restored && isObserver && !g_WasInObserverLastFrame && g_Config.autoDisableFowInObserver.load()) {
         if (g_pbFow && *g_pbFow != 0) {
             *g_pbFow = 0;
             SafeRefreshFowMap();
-            Log("Auto-disabled FOW on entering observer mode.");
+            g_SnapFowEnabled.store(false);
+        }
+    }
+    if (!restored && g_pbShowEvents && hasGs) {
+        if (isObserver) {
+            const uint8_t want = !g_PureWatchMode.load() && g_Config.allowEventsInObserver.load() ? 1 : 0;
+            if (*g_pbShowEvents != want) *g_pbShowEvents = want;
+        } else if (g_WasInObserverLastFrame && g_Config.autoFixPlayAsObservedEvents.load() && !*g_pbShowEvents) {
+            *g_pbShowEvents = 1;
+            Log("Auto-fixed events after taking control of #%d.", playerTag);
         }
     }
     g_WasInObserverLastFrame = isObserver;
 
-    if (g_pbShowEvents && hasGs) {
-        if (g_PureWatchMode.load(std::memory_order_relaxed)) {
-            if (*g_pbShowEvents != 0) *g_pbShowEvents = 0;
-        } else if (playerTag > 0 && g_Config.autoFixPlayAsObservedEvents.load() && *g_pbShowEvents == 0) {
-            *g_pbShowEvents = 1;
-            Log("Auto-fixed g_bShowEvents 0 -> 1 after taking control of Tag #%d.", playerTag);
-        } else if (isObserver) {
-            bool wantEvts = g_Config.allowEventsInObserver.load(std::memory_order_relaxed);
-            if (wantEvts && *g_pbShowEvents == 0) *g_pbShowEvents = 1;
-        }
-    }
-
-    auto orig = reinterpret_cast<ScriptedWinMgrUpdateFn>(g_VtMgrUpdate.origFn);
     orig(pMgr);
 
     g_PendingForceRefresh.store(false, std::memory_order_relaxed);
@@ -1144,6 +1306,15 @@ static bool IsMiscOpenerClick(void* pWin, void* pBtnNameStr) {
 }
 
 static void __fastcall Hook_CScriptedWindow_OnButtonClick(void* pWin, void* pBtnNameStr) {
+    if (g_RevealTnoEvent.load() && pBtnNameStr) {
+        char button[64] = {};
+        size_t length = 0;
+        if (SafeReadCStringBytes(static_cast<const uint8_t*>(pBtnNameStr), button, sizeof(button), &length)
+            && _stricmp(button, "SE_option_click") == 0) {
+            g_RevealTnoEvent.store(false);
+            g_PendingTnoEvent.store(false);
+        }
+    }
     g_PanelGraceUnpausedRemMs.store(2500ULL, std::memory_order_relaxed);
     if (IsMiscOpenerClick(pWin, pBtnNameStr)) {
         g_MiscOpenerGraceUnpausedRemMs.store(2500ULL, std::memory_order_relaxed);
@@ -1171,15 +1342,19 @@ static uint64_t __fastcall Hook_CmdSpoofSlot(void* pCmd, uint64_t a2, uint64_t a
 template <size_t Idx>
 static void __fastcall Hook_AudioEffectSlot(void* pEffect, void* pScope, void* pArg3) {
     if (g_Off.contractAudioMute && g_AudioStrOff[Idx] > 0 &&
-        g_Config.blockSuperEvents.load(std::memory_order_relaxed) &&
+        (g_Config.blockSuperEvents.load(std::memory_order_relaxed) || HasCustomSguiRules()) &&
         g_Config.muteBlockedSuperEvents.load(std::memory_order_relaxed) &&
         (!g_Config.smartFilterOnlyInObserver.load(std::memory_order_relaxed) ||
          g_FrameIsObserver.load(std::memory_order_relaxed))) {
         char nameBuf[260] = {};
         size_t len = 0;
-        if (SafeReadCStringBytes(reinterpret_cast<const uint8_t*>(pEffect) + g_AudioStrOff[Idx], nameBuf, sizeof(nameBuf), &len) &&
-            IsSuperEventAudioName(nameBuf, len)) {
-            return;
+        if (pEffect && SafeReadCStringBytes(reinterpret_cast<const uint8_t*>(pEffect) + g_AudioStrOff[Idx], nameBuf, sizeof(nameBuf), &len)) {
+            char low[260];
+            CopyToLower(nameBuf, len, low, sizeof(low));
+            if (IsSuperEventAudioName(low)) {
+                const int rule = CheckAudioRule(low);
+                if (rule < 0 || (rule == 0 && g_Config.blockSuperEvents.load())) return;
+            }
         }
     }
     auto orig = reinterpret_cast<AudioEffectExecFn>(g_AudioHooks[Idx].origFn);
@@ -1240,7 +1415,11 @@ static void __fastcall Hook_CScriptedWindow_Update(void* pWin, bool forceUpdate)
     void* guiPtr  = SafeReadGuiWinPtr(pWin);
     if (g_WinPtrCache.size() > 2048) g_WinPtrCache.clear();
     auto& meta = g_WinPtrCache[pWin];
-    if (meta.tmplPtr != tmplPtr || meta.guiWinPtr != guiPtr || !meta.hasName) {
+    const auto rules = CustomRuleGeneration();
+    if (meta.tmplPtr != tmplPtr || meta.guiWinPtr != guiPtr || !meta.hasName || meta.ruleGeneration != rules) {
+        const bool sameWindow = meta.tmplPtr == tmplPtr && meta.guiWinPtr == guiPtr;
+        meta.ruleGeneration = rules;
+        meta.tnoEvent = false;
         meta.tmplPtr = tmplPtr;
         meta.guiWinPtr = guiPtr;
         char keyBuf[260], winBuf[260], parBuf[260];
@@ -1251,6 +1430,8 @@ static void __fastcall Hook_CScriptedWindow_Update(void* pWin, bool forceUpdate)
             CopyToLower(winBuf, wLen, winLow, sizeof(winLow));
             CopyToLower(parBuf, pLen, parLow, sizeof(parLow));
             meta.customRule = CheckCustomSguiRule(keyLow, winLow);
+            meta.tnoEvent = std::strcmp(keyLow, "tno_super_events") == 0 ||
+                            std::strcmp(winLow, "tno_sg_super_event") == 0;
             meta.category = ClassifyWindow(keyLow, winLow, parLow, SafeHasParentWindow(pWin));
             meta.hasName = true;
         } else {
@@ -1259,7 +1440,7 @@ static void __fastcall Hook_CScriptedWindow_Update(void* pWin, bool forceUpdate)
             meta.hasName = false;
         }
         meta.isVisible = false;
-        meta.suppressed = false;
+        if (!sameWindow) meta.suppressed = false;
         meta.userOpened = false;
         meta.userOpenEpoch = curEpoch;
     }
@@ -1285,7 +1466,25 @@ static void __fastcall Hook_CScriptedWindow_Update(void* pWin, bool forceUpdate)
     }
 
     bool shouldSuppress = meta.hasName && EvaluateShouldSuppress(meta.category, meta.customRule, isObserver, effectiveUserOpened);
+    if (meta.tnoEvent && g_RevealTnoEvent.load()) shouldSuppress = false;
     bool needForce = forceUpdate || g_PendingForceRefresh.load(std::memory_order_relaxed) || (prevSuppressed && !shouldSuppress);
+
+    // TNO's only option runs scripted effects. Let the game evaluate the event;
+    // hide its presentation and offer the original option without synthesizing a click.
+    if (meta.tnoEvent || !shouldSuppress) {
+        ScopedSpoofHuman guard(g_Config.spoofObservedAsHumanInUi.load(std::memory_order_relaxed));
+        auto orig = reinterpret_cast<ScriptedWinUpdateFn>(g_DetourWinUpdate.trampoline);
+        orig(pWin, needForce);
+    }
+    if (meta.tnoEvent) {
+        bool destroyed = false, visible = false;
+        const bool known = SafeGetGuiWindowVisibility(pWin, destroyed, visible);
+        if (shouldSuppress && known && !destroyed && visible) g_PendingTnoEvent.store(true);
+        if (!shouldSuppress || destroyed || (needForce && known && !visible)) {
+            g_PendingTnoEvent.store(false);
+            if (destroyed || (known && !visible)) g_RevealTnoEvent.store(false);
+        }
+    }
 
     if (shouldSuppress) {
         SafeHideGuiWindow(pWin);
@@ -1295,11 +1494,6 @@ static void __fastcall Hook_CScriptedWindow_Update(void* pWin, bool forceUpdate)
         return;
     }
 
-    {
-        ScopedSpoofHuman guard(g_Config.spoofObservedAsHumanInUi.load(std::memory_order_relaxed));
-        auto orig = reinterpret_cast<ScriptedWinUpdateFn>(g_DetourWinUpdate.trampoline);
-        orig(pWin, needForce);
-    }
     meta.suppressed = false;
 
     const bool trackGrace = meta.hasName &&
@@ -2212,6 +2406,11 @@ bool IsPureWatchModeActive() {
     return g_PureWatchMode.load(std::memory_order_relaxed);
 }
 
+void NoteNativePauseKey() {
+    // Let the game handle Space. Only a matching pause transition counts as manual.
+    g_PauseKeyUntilMs.store(GetTickCount64() + 500);
+}
+
 bool IsGamePaused() {
     return g_SnapIsPaused.load(std::memory_order_relaxed);
 }
@@ -2259,6 +2458,27 @@ void StepUnitCounterScale(int delta) {
 
 void CycleUnitCounterScale() {
     StepUnitCounterScale(+1);
+}
+
+WatchDate GetWatchDate() {
+    return g_WatchDate.load(std::memory_order_relaxed);
+}
+
+uint32_t GetWarWatchGeneration() {
+    return g_WarWatchGen.load(std::memory_order_acquire);
+}
+
+WatchNotice TakeWatchNotice() {
+    return g_WatchNotice.exchange(WatchNotice::None);
+}
+
+bool HasPendingTnoEvent() {
+    return g_PendingTnoEvent.load();
+}
+
+void RequestShowTnoEvent() {
+    g_RevealTnoEvent.store(true);
+    RequestForceRefreshAllWindows();
 }
 
 WarWatchSnapshot GetWarWatchSnapshot() {

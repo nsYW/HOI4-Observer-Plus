@@ -16,15 +16,21 @@ struct NationCasualtyEntry {
     int32_t tag = 0;
     std::string name;
     int64_t casualties = 0;
+    bool present = true;
+};
+
+struct WatchDate {
+    uint16_t year = 0;
+    uint8_t month = 0;
+    uint8_t day = 0;
+
+    bool operator==(const WatchDate&) const = default;
 };
 
 struct WarWatchSnapshot {
     bool valid = false;
     bool isCumulative = false;
     uint32_t generation = 0;
-    int year = 1936;
-    int month = 1;
-    int day = 1;
     int64_t totalCasualties = 0;
     int warringNations = 0;
     std::vector<NationCasualtyEntry> topNations;
@@ -59,6 +65,10 @@ struct RuntimeStatus {
     bool operator!=(const RuntimeStatus& o) const noexcept { return !(*this == o); }
 };
 
+enum class WatchNotice {
+    None, EntryFailed, RestoreFailed, FocusFailed, LostObserver
+};
+
 enum class EngineFlagAction {
     ToggleHumanAi,
     ToggleFow,
@@ -73,6 +83,7 @@ void ShutdownHoi4Hooks();
 
 bool IsInActualMatch();
 bool IsPureWatchModeActive();
+void NoteNativePauseKey();
 bool IsGamePaused();
 int  GetGameSpeed();
 bool HasTimeControls();
@@ -82,7 +93,12 @@ int  GetEffectiveUnitCounterScalePct();
 void CycleUnitCounterScale();
 void StepUnitCounterScale(int delta);
 RuntimeStatus GetRuntimeStatus();
+WatchDate GetWatchDate();
 WarWatchSnapshot GetWarWatchSnapshot();
+uint32_t GetWarWatchGeneration();
+WatchNotice TakeWatchNotice();
+bool HasPendingTnoEvent();
+void RequestShowTnoEvent();
 
 void RequestEngineFlagAction(EngineFlagAction action);
 void RequestForceRefreshAllWindows();

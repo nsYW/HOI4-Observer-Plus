@@ -197,9 +197,11 @@ int main(int argc, char** argv) {
 
     const uint32_t inlineRvas[] = { rvaWinUpdate, rvaPostCmd, rvaGuiRec };
     const char* inlineNames[]   = { "CScriptedWindow::Update", "CSession::PostCommand", "CGui::RenderRecursive" };
+    bool checksPassed = true;
     for (int i = 0; i < 3; ++i) {
         size_t po = 0, pl = 0;
         auto st = sig_engine::VerifySafeProloguePatchEx(pe, inlineRvas[i], 5u, true, true, po, pl);
+        if (st != sig_engine::PatchSafetyStatus::Ok) checksPassed = false;
         printf("[PROLOGUE] %s (0x%X): status=%d patchOff=%zu patchLen=%zu\n",
             inlineNames[i], inlineRvas[i], (int)st, po, pl);
     }
@@ -218,11 +220,12 @@ int main(int argc, char** argv) {
         opts.macro_name  = "OBSPLUS_BODY_CONTRACT_SLOTS";
         opts.refresh_cmd = "verify_sigs.exe --dump-contracts src\\body_contracts.h";
         bool dumped = sig_engine::DumpBodyContractsHeader(pe, rows, sizeof(rows) / sizeof(rows[0]), dumpPath, opts);
+        if (!dumped) checksPassed = false;
         printf("[CONTRACTS] Dump %s -> %s\n", dumpPath, dumped ? "OK" : "FAILED");
     }
 
     UnmapViewOfFile(view);
     CloseHandle(hMap);
     CloseHandle(hFile);
-    return (rttiOk == rttiTotal && rvaWinUpdate && rvaPostCmd && rvaIsAiEval && rvaGuiRec && rvaChangePlayerExec && rvaDipGetCas && songOff && sndOff) ? 0 : 2;
+    return (checksPassed && rttiOk == rttiTotal && rvaMgrUpdate && rvaWinUpdate && rvaPostCmd && rvaIsAiEval && rvaGuiRec && rvaChangePlayerExec && rvaDipGetCas && songOff && sndOff) ? 0 : 2;
 }

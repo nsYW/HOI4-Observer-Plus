@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <atomic>
+#include <cstdint>
 
 namespace ObsPlus {
 struct Config {
@@ -48,6 +49,7 @@ void RequestSaveConfigAsync();
 
 int CheckCustomSguiRule(const char* keyLow, const char* winNameLow);
 bool HasCustomSguiRules();
+uint32_t CustomRuleGeneration();
 void AddCustomSguiRule(const std::string& pattern, bool allow);
 
 }
