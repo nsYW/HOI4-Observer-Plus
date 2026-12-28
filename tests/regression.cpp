@@ -190,6 +190,168 @@ void TestWatch() {
     CHECK(game.player == 0 && game.obs == 7);
 }
 
+// Model the real map icon -> window -> GUI node indirection, including nodes
+// that leave the manager before the next main-root draw.
+struct MapWindow {
+    void** methods;
+    float scale;
+};
+struct MapIcon {
+    void** type;
+    void* pad = nullptr;
+    MapWindow* window;
+};
+struct MapBucket {
+    MapIcon** items;
+    int32_t capacity, count;
+    void* pad = nullptr;
+};
+struct MapManager {
+    MapWindow* container;
+    MapBucket buckets[2];
+};
+static_assert(offsetof(MapIcon, window) == 0x10 && sizeof(MapBucket) == 0x18);
+
+void TestCounterDraw() {
+    Start();
+    static void* winMethods[27]{};
+    static int nodeReads = 0;
+    winMethods[26] = (void*)+[](void* p) { ++nodeReads; return static_cast<uint8_t*>(p); };
+    void* types[5]{};
+    g_VtUnitsStack = types;
+    g_VtUnitsStackGroup = types + 1;
+    g_VtLandCombat = types + 2;
+    g_VtNavalCombat = types + 3;
+    static MapWindow root{ winMethods, 1.f }, unit{ winMethods, 0.9f }, group{ winMethods, 1.2f },
+                     land{ winMethods, 1.f }, naval{ winMethods, 1.f }, other{ winMethods, 0.8f };
+    MapIcon a{ types, nullptr, &unit }, b{ types + 1, nullptr, &group },
+            c{ types + 2, nullptr, &land }, d{ types + 3, nullptr, &naval },
+            e{ types + 4, nullptr, &other };
+    MapIcon* units[] = { nullptr, &a, &b, &e, &a };
+    MapIcon* battles[] = { &c, &d };
+    MapManager manager{ &root, { {units, 5, 5}, {battles, 2, 2} } };
+    void* mgr = &manager;
+    g_ppMapIconManager = &mgr;
+    g_Off.offMapIconsContainer = offsetof(MapManager, container);
+    g_Off.offMapIconBuckets = offsetof(MapManager, buckets);
+    g_Off.mapIconBucketCount = 2;
+    g_Off.offNodeScale = offsetof(MapWindow, scale);
+    auto orig = g_DetourGuiRenderRec.trampoline;
+    static int draws = 0;
+    g_DetourGuiRenderRec.trampoline = (void*)+[](void*, void*, void* node, void*, void*, void*, void*, float) {
+        ++draws;
+        if (IsPureWatchModeActive()) {
+            CHECK(node == &root);
+            const int pct = GetEffectiveUnitCounterScalePct();
+            CHECK(unit.scale == (pct == 100 ? 0.9f : pct / 100.f));
+            CHECK(group.scale == (pct == 100 ? 1.2f : pct / 100.f));
+            CHECK(std::fabs(land.scale - (1.f + std::max(pct - 100, 0) * 0.006f)) < 0.0001f);
+            CHECK(naval.scale == land.scale);
+        } else {
+            CHECK(node != &root && unit.scale == 0.9f && group.scale == 1.2f);
+        }
+        CHECK(other.scale == 0.8f);
+    };
+    Enter();
+    for (int pct : {60, 75, 75, 100, 135, 165}) {
+        g_Config.unitCounterScalePct = pct;
+        nodeReads = 0;
+        Render(); // Multiple draws can share one game update.
+        CHECK(nodeReads == (pct == 100 ? 1 : pct < 100 ? 4 : 6));
+        CHECK(unit.scale == 0.9f && group.scale == 1.2f && other.scale == 0.8f);
+        CHECK(land.scale == 1.f && naval.scale == 1.f);
+    }
+    auto draw = g_DetourGuiRenderRec.trampoline;
+    struct CancelDraw {};
+    g_DetourGuiRenderRec.trampoline = (void*)+[](void*, void*, void*, void*, void*, void*, void*, float) {
+        CHECK(unit.scale == 1.65f);
+        group.scale = 1.1f; // The game updated one of the nodes during rendering.
+        throw CancelDraw{};
+    };
+    try {
+        Render();
+        CHECK(false);
+    } catch (CancelDraw&) {
+        CHECK(unit.scale == 0.9f && group.scale == 1.1f && land.scale == 1.f && naval.scale == 1.f);
+    }
+    group.scale = 1.2f;
+    g_DetourGuiRenderRec.trampoline = draw;
+    Render();
+    mgr = nullptr;
+    Escape();
+    CHECK(GetEffectiveUnitCounterScalePct() == 100 && g_Config.unitCounterScalePct == 165);
+    Render();
+    CHECK(draws == 8 && unit.scale == 0.9f && group.scale == 1.2f && land.scale == 1.f);
+    g_Config.unitCounterScalePct = 60;
+    g_DetourGuiRenderRec.trampoline = orig;
+    g_ppMapIconManager = nullptr;
+    g_VtUnitsStack = g_VtUnitsStackGroup = g_VtLandCombat = g_VtNavalCombat = nullptr;
+}
+
+void ClickWatch(UiRect rect) {
+    const auto x = (LogicalVpW() - kWatchBarW) / 2 + rect.x + rect.w / 2;
+    const auto pos = MAKELPARAM(x, kWatchTopY + rect.y + rect.h / 2);
+    CHECK(HandleOverlayMessage(nullptr, nullptr, WM_LBUTTONDOWN, MK_LBUTTON, pos));
+    CHECK(HandleOverlayMessage(nullptr, nullptr, WM_LBUTTONUP, 0, pos));
+    Tick();
+}
+
+void TestCounterViews() {
+    Start();
+    using View = WatchCounterView;
+    CHECK(g_Config.watchCounterView == View::Grouped);
+    const float original[] = { 900, 120, 875, 90, 180, 350, 350, 1500, 1500 };
+    static_assert(std::size(original) == kNumUnitFloatDefines);
+    float distances[kNumUnitFloatDefines];
+    for (int i = 0; i < kNumUnitFloatDefines; ++i) {
+        distances[i] = original[i];
+        g_pUnitFloats[i] = distances + i;
+    }
+    auto restored = [&] { return std::equal(std::begin(original), std::end(original), distances); };
+    g_Off.contractUnitBoost = true;
+    g_Config.unitCounterScalePct = 75;
+    Enter();
+    CHECK(distances[0] == 3150 && distances[7] == 5250 && distances[8] == 5250);
+    CHECK(std::equal(original + 1, original + 7, distances + 1));
+    ClickWatch(kWatchRcView);
+    CHECK(g_Config.watchCounterView == View::Battles && GetEffectiveUnitCounterScalePct() == 100);
+    CHECK(distances[0] == 0 && distances[1] == 0 && distances[2] == 0);
+    CHECK(distances[7] == 5250 && distances[8] == 5250 && !fog);
+    ClickWatch(kWatchRcScale);
+    CHECK(g_Config.unitCounterScalePct == 75);
+    ClickWatch(kWatchRcView);
+    CHECK(g_Config.watchCounterView == View::Detailed && GetEffectiveUnitCounterScalePct() == 75);
+    CHECK(distances[0] == 3150 && distances[1] == 420 && distances[2] == 3062.5f);
+    for (int i = 3; i <= 6; ++i) CHECK(distances[i] == original[i] * 2.8f);
+    ClickWatch(kWatchRcView);
+    CHECK(g_Config.watchCounterView == View::Grouped && distances[0] == 3150);
+    CHECK(std::equal(original + 1, original + 7, distances + 1));
+    ClickWatch(kWatchRcExit);
+    CHECK(!IsPureWatchModeActive() && restored() && fog);
+
+    Enter();
+    ClickWatch(kWatchRcView);
+    game.player = 12;
+    Tick();
+    CHECK(!IsPureWatchModeActive() && restored());
+    Enter();
+    CHECK(distances[0] == 0);
+    distances[7] = 1234; // A new game or another plugin replaced the old value.
+    Lobby();
+    CHECK(distances[7] == 1234 && distances[0] == 900 && distances[8] == 1500);
+    g_Off.contractUnitBoost = false;
+    for (auto& slot : g_pUnitFloats) slot = nullptr;
+    Start();
+    Enter();
+    CHECK(!HasWatchCounterViews() && GetEffectiveUnitCounterScalePct() == 75);
+    Escape();
+    g_Off.contractMapIconScale = false;
+    Enter();
+    CHECK(noGui && !CanScaleUnitCounters() && GetEffectiveUnitCounterScalePct() == 100);
+    Escape();
+    g_Off.contractMapIconScale = true;
+}
+
 void TestAutoContinue() {
     Start();
     paused = true;
@@ -433,7 +595,7 @@ void TestTno() {
     g_WinPtrCache.clear();
 }
 
-void TestFilters() {
+void TestFilters(const wchar_t* path) {
     Start();
     Action(EngineFlagAction::ToggleObserverMode);
     CHECK(ClassifyWindow("kr_intro_screen_button", "", "", true) == WinCategory::EmbeddedHud);
@@ -446,12 +608,6 @@ void TestFilters() {
     CHECK(!EvaluateShouldSuppress(WinCategory::MiscPopup, 0, false, false));
     CHECK(EvaluateShouldSuppress(WinCategory::MiscPopup, 0, true, false));
 
-    wchar_t dir[MAX_PATH]{}, path[MAX_PATH]{};
-    if (!GetTempPathW(MAX_PATH, dir) || !GetTempFileNameW(dir, L"obp", 0, path)) {
-        CHECK(false);
-        return;
-    }
-    g_IniPath = path;
     std::ofstream(path) << "\xEF\xBB\xBF[Settings]\nBlockSuperEvents=1\n"
         "[SguiAllow]\ndemo_super_event\nTNO_SG_Super_Event\nUSA_american_iranian_war_super_event\n";
     LoadConfig();
@@ -489,6 +645,58 @@ void TestFilters() {
     g_Config.blockSuperEvents = false;
     LoadConfig();
     CHECK(g_Config.blockSuperEvents.load());
+}
+
+void TestFloatingEye() {
+    Start();
+    g_PanelOpen = g_PanelPosInited = false;
+    g_Config.floatBtnNormX = 1.f;
+    g_Config.floatBtnNormY = .5f;
+    struct Screen { int width, height; float scale; int size; };
+    const Screen screens[] = {
+        {1280, 720, 1.f, 24}, {1920, 1080, 1.f, 30}, {1920, 1080, 1.5f, 30},
+        {3440, 1440, 1.5f, 40}, {3840, 2160, 1.85f, 60}, {2560, 1440, 4.f / 3.f, 40}
+    };
+    for (const auto& screen : screens) {
+        g_VpW = screen.width;
+        g_VpH = screen.height;
+        g_UiScale = screen.scale;
+        const auto r = GetButtonRect();
+        CHECK(r.w == screen.size && r.h == r.w);
+        CHECK(r.x + r.w == screen.width - std::lround(4 * screen.scale));
+        CHECK(r.y + r.h / 2 == screen.height / 2);
+        CHECK(!HandleOverlayMessage(nullptr, nullptr, WM_MOUSEMOVE, 0, MAKELPARAM(r.x - 1, r.y)));
+        CHECK(HandleOverlayMessage(nullptr, nullptr, WM_MOUSEMOVE, 0, MAKELPARAM(r.x + r.w - 1, r.y + r.h - 1)));
+        CHECK(!HandleOverlayMessage(nullptr, nullptr, WM_MOUSEMOVE, 0, MAKELPARAM(r.x + r.w, r.y)));
+    }
+    const auto r = GetButtonRect();
+    const auto center = MAKELPARAM(r.x + r.w / 2, r.y + r.h / 2);
+    CHECK(HandleOverlayMessage(nullptr, nullptr, WM_LBUTTONDOWN, MK_LBUTTON, center));
+    CHECK(HandleOverlayMessage(nullptr, nullptr, WM_LBUTTONUP, 0, center));
+    CHECK(g_PanelOpen && (g_PanelX + kPanelW) * g_UiScale.load() < r.x);
+    g_PanelOpen = g_PanelPosInited = false;
+    CHECK(HandleOverlayMessage(nullptr, nullptr, WM_LBUTTONDOWN, MK_LBUTTON, center));
+    CHECK(HandleOverlayMessage(nullptr, nullptr, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(650, 720)));
+    CHECK(HandleOverlayMessage(nullptr, nullptr, WM_LBUTTONUP, 0, MAKELPARAM(650, 720)));
+    CHECK(!g_DraggingBtn && !g_PanelOpen && GetButtonRect().x == 630);
+    CHECK(g_Config.floatBtnNormX == .25f && g_Config.floatBtnNormY == .5f);
+    g_VpW = 1920;
+    g_VpH = 1080;
+    g_UiScale = 1.f;
+    CHECK(GetButtonRect().x == 473 && GetButtonRect().y == 525);
+    g_EyeHighlight = {};
+}
+
+void TestConfig() {
+    wchar_t dir[MAX_PATH]{}, path[MAX_PATH]{};
+    if (!GetTempPathW(MAX_PATH, dir) || !GetTempFileNameW(dir, L"obp", 0, path)) {
+        CHECK(false);
+        return;
+    }
+    g_IniPath = path;
+    TestFilters(path);
+    TestCounterViews();
+    TestFloatingEye();
     for (int i = 0; i < 100; ++i) {
         g_Config.floatBtnX = i;
         RequestSaveConfigAsync();
@@ -503,8 +711,16 @@ void TestFilters() {
     CHECK(idle);
     if (!idle) return;
     g_Config.floatBtnX = -1;
+    g_Config.floatBtnNormX = g_Config.floatBtnNormY = -1.f;
+    g_Config.watchCounterView = WatchCounterView::Grouped;
+    g_Config.unitCounterScalePct = 60;
     LoadConfig();
     CHECK(g_Config.floatBtnX == 99);
+    CHECK(GetButtonRect().x == 473 && GetButtonRect().y == 525);
+    CHECK(g_Config.watchCounterView == WatchCounterView::Battles && g_Config.unitCounterScalePct == 75);
+    std::ofstream(path) << "[Settings]\nWatchCounterView=unknown\n";
+    LoadConfig();
+    CHECK(g_Config.watchCounterView == WatchCounterView::Grouped);
     CHECK(DeleteFileW(path));
     g_IniPath.clear();
 }
@@ -536,6 +752,30 @@ bool HasUploadedPixels(ID3D11Texture2D* texture, std::vector<uint32_t>* pixels =
     return found;
 }
 
+void TestEyeHighlight() {
+    std::vector<uint32_t> idle, half, full, restored;
+    auto& glow = g_EyeHighlight;
+    CHECK(!glow.Moving() && !glow.Advance(GetTickCount64()));
+    UploadEyeballTexture();
+    CHECK(HasUploadedPixels(g_pBtnTex, &idle));
+    glow.SetHovered(true);
+    CHECK(glow.Advance(glow.lastMs + 60) && glow.Strength() == .5f);
+    UploadEyeballTexture();
+    CHECK(HasUploadedPixels(g_pBtnTex, &half) && half != idle);
+    glow.SetHovered(false);
+    CHECK(glow.Advance(glow.lastMs + 30) && glow.Strength() < .5f && glow.Strength() > 0.f);
+    glow.SetHovered(true);
+    CHECK(glow.Advance(glow.lastMs + 120) && !glow.Moving() && glow.Strength() == 1.f);
+    UploadEyeballTexture();
+    CHECK(HasUploadedPixels(g_pBtnTex, &full) && full != half);
+    const int dot = 6 * kEldritchBtnSize + kEldritchBtnSize - 6;
+    CHECK(idle.size() > dot && full.size() > dot && idle[dot] == 0xFFFFB846 && full[dot] == idle[dot]);
+    glow.SetHovered(false);
+    CHECK(glow.Advance(glow.lastMs + 120) && !glow.Moving());
+    UploadEyeballTexture();
+    CHECK(HasUploadedPixels(g_pBtnTex, &restored) && restored == idle);
+}
+
 void TestDayRepaint() {
     std::vector<uint32_t> before, partial, full;
     CHECK(HasUploadedPixels(g_pWatchTex, &before));
@@ -563,6 +803,7 @@ void TestOverlay() {
         std::printf("[SKIP] DX11 WARP unavailable (0x%08X)\n", (unsigned)hr);
         return;
     }
+    g_Off.contractUnitBoost = true;
     Enter();
     for (int scale : { 1, 2 }) {
         const bool ready = CreateOverlayTextures(scale);
@@ -572,13 +813,20 @@ void TestOverlay() {
         g_PanelNotice = scale == 1 ? WatchNotice::None : WatchNotice::RestoreFailed;
         g_CachedStatus = GetRuntimeStatus();
         g_HasTnoAction = true;
-        UploadEyeballTexture();
+        TestEyeHighlight();
         PaintAndUploadPanelTexture();
         CHECK(HasUploadedPixels(g_pBtnTex) && HasUploadedPixels(g_pPanelTex));
         PublishStats({});
         UpdateWatchBarTexture();
         CHECK(!g_WatchHasWars && HasUploadedPixels(g_pWatchTex));
+        std::vector<uint32_t> grouped, battles;
+        CHECK(HasUploadedPixels(g_pWatchTex, &grouped));
+        g_Config.watchCounterView = WatchCounterView::Battles;
+        g_WatchBarDirty = true;
+        UpdateWatchBarTexture();
+        CHECK(HasUploadedPixels(g_pWatchTex, &battles) && battles != grouped);
         TestDayRepaint();
+        g_Config.watchCounterView = WatchCounterView::Grouped;
         WarWatchSnapshot ws;
         ws.valid = ws.isCumulative = true;
         ws.totalCasualties = 1000;
@@ -594,6 +842,7 @@ void TestOverlay() {
         CHECK(g_pDevice->GetDeviceRemovedReason() == S_OK);
     }
     Escape();
+    g_Off.contractUnitBoost = false;
     ReleaseAllDxResources();
     FreeGdiDibs();
     std::puts("[TEST] DX11 WARP overlay at 1x and 2x");
@@ -603,10 +852,11 @@ void TestOverlay() {
 int main() {
     Init();
     TestWatch();
+    TestCounterDraw();
     TestAutoContinue();
     TestWatchCalendar();
     TestCampaign();
-    TestFilters();
+    TestConfig();
     TestOverlay();
     std::printf("[TEST] %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

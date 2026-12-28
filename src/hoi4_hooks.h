@@ -89,6 +89,8 @@ int  GetGameSpeed();
 bool HasTimeControls();
 void RequestSetGameSpeed(int speed1to5);
 void RequestObserveCountry(int32_t countryTag);
+bool HasWatchCounterViews();
+bool CanScaleUnitCounters();
 int  GetEffectiveUnitCounterScalePct();
 void CycleUnitCounterScale();
 void StepUnitCounterScale(int delta);

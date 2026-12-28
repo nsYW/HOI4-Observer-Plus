@@ -27,7 +27,7 @@ using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
 
 static constexpr int kPanelW    = 360;
 static constexpr int kPanelH    = 224;
-static constexpr int kWatchBarW = 868;
+static constexpr int kWatchBarW = 936;
 static constexpr int kWatchBarH = 36;
 static constexpr int kWatchMaxH = 292;
 static constexpr int kWatchTopY = 10;
@@ -113,7 +113,35 @@ static int  g_PanelY           = 80;
 static bool g_DraggingPanel    = false;
 static int  g_DragOffX         = 0, g_DragOffY = 0;
 
-static bool g_BtnHovered       = false;
+struct EyeHighlight {
+    static constexpr int durationMs = 120;
+    int progressMs = 0;
+    int targetMs = 0;
+    uint64_t lastMs = 0;
+
+    void SetHovered(bool hovered) {
+        const int target = hovered ? durationMs : 0;
+        if (target == targetMs) return;
+        targetMs = target;
+        lastMs = GetTickCount64();
+    }
+
+    bool Moving() const { return progressMs != targetMs; }
+
+    bool Advance(uint64_t now) {
+        if (!Moving() || now <= lastMs) return false;
+        const int step = static_cast<int>(std::min<uint64_t>(now - lastMs, durationMs));
+        lastMs = now;
+        progressMs = std::clamp(progressMs + (targetMs ? step : -step), 0, durationMs);
+        return true;
+    }
+
+    float Strength() const {
+        const float t = static_cast<float>(progressMs) / durationMs;
+        return t * t * (3.f - 2.f * t);
+    }
+};
+static EyeHighlight g_EyeHighlight;
 static bool g_BtnPressed       = false;
 static bool g_DraggingBtn      = false;
 static bool g_BtnDraggedMoved  = false;
@@ -193,9 +221,15 @@ static constexpr int    kWatchSpdW     = 19;
 static constexpr UiRect kWatchRcAuto   = { 544, 6, 26,  24 };
 static constexpr UiRect kWatchRcBoard  = { 574, 6, 74,  24 };
 static constexpr UiRect kWatchRcScale  = { 652, 6, 82,  24 };
-static constexpr UiRect kWatchRcHide   = { 738, 6, 40,  24 };
-static constexpr UiRect kWatchRcExit   = { 782, 6, 78,  24 };
+static constexpr UiRect kWatchRcView   = { 738, 6, 64,  24 };
+static constexpr UiRect kWatchRcHide   = { 806, 6, 40,  24 };
+static constexpr UiRect kWatchRcExit   = { 850, 6, 78,  24 };
 static constexpr UiRect kWatchRcCumul  = { 12,  kWatchBarH + 4, 152, 18 };
+
+static constexpr UiRect WatchBoardRow(int index) {
+    constexpr int width = (kWatchBarW - 2 * 12 - 8) / 2;
+    return { 12 + (index % 2) * (width + 8), kWatchBarH + 26 + (index / 2) * 24, width, 20 };
+}
 
 static bool IsEnglishUi() {
     int lang = g_Config.language.load(std::memory_order_relaxed);
@@ -261,69 +295,61 @@ static std::wstring FormatCasualties(int64_t cas) {
     return buf;
 }
 
-static int ClampBtnX(int x) {
-    int lw = LogicalVpW();
-    if (x < 4) return 4;
-    if (x > lw - kEldritchBtnSize - 4) return std::max(4, lw - kEldritchBtnSize - 4);
-    return x;
-}
-
-static int ClampBtnY(int y) {
-    int lh = LogicalVpH();
-    if (y < 4) return 4;
-    if (y > lh - kEldritchBtnSize - 4) return std::max(4, lh - kEldritchBtnSize - 4);
-    return y;
-}
-
-static void GetButtonRect(int& outX, int& outY) {
-    int lw = LogicalVpW();
-    int lh = LogicalVpH();
-    int x = -1, y = -1;
-    if (g_DraggingBtn && g_BtnCurX >= 0 && g_BtnCurY >= 0) {
-        x = g_BtnCurX;
-        y = g_BtnCurY;
-    } else {
-        float nx = g_Config.floatBtnNormX.load(std::memory_order_relaxed);
-        float ny = g_Config.floatBtnNormY.load(std::memory_order_relaxed);
-        if (nx >= 0.0f && nx <= 1.0f && ny >= 0.0f && ny <= 1.0f) {
-            x = static_cast<int>(std::lround(nx * std::max(1, lw - kEldritchBtnSize)));
-            y = static_cast<int>(std::lround(ny * std::max(1, lh - kEldritchBtnSize)));
+// The eye uses back-buffer pixels for drawing, hit testing and dragging. Its
+// source texture and the DPI-scaled panel have independent dimensions.
+static UiRect GetButtonRect() {
+    const int width = g_VpW.load(std::memory_order_relaxed);
+    const int height = g_VpH.load(std::memory_order_relaxed);
+    const float s = g_UiScale.load(std::memory_order_relaxed);
+    const int size = std::clamp(static_cast<int>(std::lround(height * 30.f / 1080.f)), 24, 60);
+    const int margin = static_cast<int>(std::lround(4 * s));
+    const int spanX = width - size, spanY = height - size;
+    int x = g_BtnCurX, y = g_BtnCurY;
+    if (!g_DraggingBtn) {
+        const float nx = g_Config.floatBtnNormX.load(std::memory_order_relaxed);
+        const float ny = g_Config.floatBtnNormY.load(std::memory_order_relaxed);
+        if (nx >= 0.f && nx <= 1.f && ny >= 0.f && ny <= 1.f) {
+            x = static_cast<int>(std::lround(nx * spanX));
+            y = static_cast<int>(std::lround(ny * spanY));
         } else {
-            int lx = g_Config.floatBtnX.load(std::memory_order_relaxed);
-            int ly = g_Config.floatBtnY.load(std::memory_order_relaxed);
-            if (lx >= 0 && ly >= 0) {
-                x = lx;
-                y = ly;
-            } else {
-                x = lw - kEldritchBtnSize - 94;
-                y = lh - kEldritchBtnSize - 46;
-            }
+            const int lx = g_Config.floatBtnX.load(std::memory_order_relaxed);
+            const int ly = g_Config.floatBtnY.load(std::memory_order_relaxed);
+            const bool saved = lx >= 0 && ly >= 0;
+            x = saved ? std::lround(lx * s) : spanX - std::lround(94 * s);
+            y = saved ? std::lround(ly * s) : spanY - std::lround(46 * s);
         }
     }
-    outX = ClampBtnX(x);
-    outY = ClampBtnY(y);
+    return { std::clamp(x, margin, std::max(margin, spanX - margin)),
+             std::clamp(y, margin, std::max(margin, spanY - margin)), size, size };
 }
 
-static void PersistButtonPosNormalized(int lx, int ly) {
-    int lw = std::max(1, LogicalVpW() - kEldritchBtnSize);
-    int lh = std::max(1, LogicalVpH() - kEldritchBtnSize);
-    float nx = std::clamp(static_cast<float>(lx) / static_cast<float>(lw), 0.0f, 1.0f);
-    float ny = std::clamp(static_cast<float>(ly) / static_cast<float>(lh), 0.0f, 1.0f);
-    g_Config.floatBtnNormX.store(nx, std::memory_order_relaxed);
-    g_Config.floatBtnNormY.store(ny, std::memory_order_relaxed);
-    g_Config.floatBtnX.store(lx, std::memory_order_relaxed);
-    g_Config.floatBtnY.store(ly, std::memory_order_relaxed);
-    RequestSaveConfigAsync();
+static void EndButtonDrag() {
+    if (g_BtnDraggedMoved) {
+        const auto rect = GetButtonRect();
+        const float s = g_UiScale.load(std::memory_order_relaxed);
+        const int spanX = std::max(1, g_VpW.load(std::memory_order_relaxed) - rect.w);
+        const int spanY = std::max(1, g_VpH.load(std::memory_order_relaxed) - rect.h);
+        g_Config.floatBtnNormX.store(static_cast<float>(rect.x) / spanX);
+        g_Config.floatBtnNormY.store(static_cast<float>(rect.y) / spanY);
+        // Keep the legacy INI coordinates in logical UI units.
+        g_Config.floatBtnX.store(std::lround(rect.x / s));
+        g_Config.floatBtnY.store(std::lround(rect.y / s));
+        RequestSaveConfigAsync();
+    }
+    g_DraggingBtn = g_BtnPressed = false;
+    g_BtnCurX = g_BtnCurY = -1;
+    g_BtnDirty = true;
 }
 
 static void ClampPanelPos() {
     int lw = LogicalVpW();
     int lh = LogicalVpH();
     if (!g_PanelPosInited) {
-        int bx = 0, by = 0;
-        GetButtonRect(bx, by);
-        g_PanelX = (bx >= kPanelW + 20) ? (bx - kPanelW - 12) : (bx + kEldritchBtnSize + 12);
-        g_PanelY = by + kEldritchBtnSize - kPanelH;
+        const auto rect = GetButtonRect();
+        const float s = g_UiScale.load(std::memory_order_relaxed);
+        const int left = std::lround(rect.x / s);
+        g_PanelX = left >= kPanelW + 20 ? left - kPanelW - 12 : std::lround((rect.x + rect.w) / s) + 12;
+        g_PanelY = std::lround((rect.y + rect.h) / s) - kPanelH;
         g_PanelPosInited = true;
     }
     if (g_PanelX < 8) g_PanelX = 8;
@@ -522,9 +548,9 @@ static void UploadEyeballTexture() {
     const int h = kEldritchBtnSize;
     uint32_t pxOut[kEldritchBtnSize * kEldritchBtnSize];
 
-    bool hovered = g_BtnHovered;
+    const float highlight = g_EyeHighlight.Strength();
     bool pressed = g_BtnPressed;
-    int brightDelta = pressed ? -22 : (hovered ? 24 : 0);
+    int brightDelta = pressed ? -22 : std::lround(24 * highlight);
     int yShift = pressed ? 1 : 0;
     const float cx = w * 0.5f;
     const float cy = h * 0.5f;
@@ -541,11 +567,11 @@ static void UploadEyeballTexture() {
             int b = static_cast<int>(px & 0xFF) + brightDelta;
 
             int outA = srcA;
-            if (hovered) {
+            if (highlight > 0.f) {
                 float dist = std::sqrt((x + 0.5f - cx) * (x + 0.5f - cx) + (y + 0.5f - cy) * (y + 0.5f - cy));
                 float ringDist = std::fabs(dist - rimRadius);
                 if (ringDist < 1.8f) {
-                    float ringAlpha = (1.8f - ringDist) / 1.8f;
+                    float ringAlpha = highlight * (1.8f - ringDist) / 1.8f;
                     float mix = ringAlpha * 0.68f;
                     if (srcA > 0) {
                         r = static_cast<int>(r * (1.0f - mix) + 145 * mix);
@@ -879,15 +905,31 @@ static void PaintAndUploadWatchBarTexture(WatchDate date) {
         hasWars ? (showBoard ? RGB(255, 210, 210) : RGB(214, 240, 255)) : RGB(114, 124, 140),
         fSm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    bool scaleHov = kWatchRcScale.Contains(lx, ly);
+    const bool hasViews = HasWatchCounterViews();
+    const auto view = g_Config.watchCounterView.load(std::memory_order_relaxed);
+    const bool battlesOnly = hasViews && view == WatchCounterView::Battles;
+    const bool viewHov = hasViews && kWatchRcView.Contains(lx, ly);
+    const wchar_t* viewLabel = !hasViews ? (en ? L"Default" : L"默认") :
+        battlesOnly ? (en ? L"Battles" : L"仅战斗") :
+        view == WatchCounterView::Detailed ? (en ? L"Detailed" : L"详细显示") :
+                                             (en ? L"Grouped" : L"自动聚合");
+    DrawBox(hdc, kWatchRcView, viewHov ? RGB(46, 98, 124) : RGB(30, 44, 58),
+            viewHov ? RGB(126, 224, 255) : RGB(78, 134, 168));
+    DrawTextRect(hdc, kWatchRcView, viewLabel, hasViews ? RGB(214, 242, 255) : RGB(114, 124, 140),
+                 fSm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    const bool canScale = CanScaleUnitCounters();
+    bool scaleHov = canScale && kWatchRcScale.Contains(lx, ly);
     int sp = GetEffectiveUnitCounterScalePct();
     wchar_t scaleTxt[32];
-    if (sp % 10 == 0) swprintf_s(scaleTxt, en ? L"Cnt %.1fx" : L"兵牌 %.1fx", sp / 100.0);
+    if (!canScale) wcscpy_s(scaleTxt, en ? L"Cnt Off" : L"兵牌已关");
+    else if (sp % 10 == 0) swprintf_s(scaleTxt, en ? L"Cnt %.1fx" : L"兵牌 %.1fx", sp / 100.0);
     else swprintf_s(scaleTxt, en ? L"Cnt %.2fx" : L"兵牌 %.2fx", sp / 100.0);
     DrawBox(hdc, kWatchRcScale,
         scaleHov ? RGB(46, 98, 124) : (sp != 100 ? RGB(30, 74, 96) : RGB(30, 38, 50)),
         scaleHov ? RGB(126, 224, 255) : (sp != 100 ? RGB(88, 184, 220) : RGB(68, 86, 108)));
-    DrawTextRect(hdc, kWatchRcScale, scaleTxt, RGB(214, 242, 255), fSm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextRect(hdc, kWatchRcScale, scaleTxt, canScale ? RGB(214, 242, 255) : RGB(114, 124, 140),
+                 fSm, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     bool hideOn  = g_Config.watchBarAutoHide.load(std::memory_order_relaxed);
     bool hideHov = kWatchRcHide.Contains(lx, ly);
@@ -916,17 +958,13 @@ static void PaintAndUploadWatchBarTexture(WatchDate date) {
             RGB(134, 156, 178), fSm, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
         int64_t maxCas = std::max<int64_t>(1, ws.topNations[0].casualties);
-        const int colW = 418;
-        const int colX[2] = { 12, 438 };
         for (int idx = 0; idx < shownCount; ++idx) {
-            int col = idx % 2;
-            int row = idx / 2;
-            int rx = colX[col];
-            int ry = kWatchBarH + 26 + row * 24;
+            const auto row = WatchBoardRow(idx);
+            const int rx = row.x, ry = row.y, colW = row.w;
             const auto& n = ws.topNations[idx];
             bool rowHov = (idx == g_LastBoardRowHov);
 
-            DrawBox(hdc, { rx, ry, colW, 20 },
+            DrawBox(hdc, row,
                 rowHov ? RGB(34, 44, 60) : RGB(22, 26, 36),
                 rowHov ? RGB(108, 196, 232) : RGB(40, 48, 62));
 
@@ -983,7 +1021,7 @@ static void UpdateWatchBarTexture() {
     }
 }
 
-static void ScreenClientToLogical(HWND msgHwnd, HWND gameHwnd, LPARAM lp, bool isScreenCoords, int& outX, int& outY) {
+static POINT MouseViewportPosition(HWND msgHwnd, HWND gameHwnd, LPARAM lp, bool isScreenCoords) {
     POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
     if (isScreenCoords) {
         ScreenToClient(gameHwnd, &pt);
@@ -997,26 +1035,15 @@ static void ScreenClientToLogical(HWND msgHwnd, HWND gameHwnd, LPARAM lp, bool i
         vx = pt.x * g_VpW.load(std::memory_order_relaxed) / cr.right;
         vy = pt.y * g_VpH.load(std::memory_order_relaxed) / cr.bottom;
     }
-    float s = g_UiScale.load(std::memory_order_relaxed);
-    outX = static_cast<int>(std::lround(vx / s));
-    outY = static_cast<int>(std::lround(vy / s));
+    return { vx, vy };
 }
 
 static void ClearTransientHoverAndDrag() {
-    if (g_DraggingBtn) {
-        if (g_BtnDraggedMoved) {
-            PersistButtonPosNormalized(ClampBtnX(g_BtnCurX), ClampBtnY(g_BtnCurY));
-        }
-        g_DraggingBtn = false;
-        g_BtnPressed = false;
-        g_BtnCurX = -1;
-        g_BtnCurY = -1;
-        g_BtnDirty = true;
-    }
+    if (g_DraggingBtn) EndButtonDrag();
     g_DraggingPanel = false;
     g_OverlayOwnsLBtn = false;
     g_OverlayOwnsRBtn = false;
-    if (g_BtnHovered) { g_BtnHovered = false; g_BtnDirty = true; }
+    g_EyeHighlight.SetHovered(false);
     if (g_LastPanelHoverId != 0) { g_LastPanelHoverId = 0; g_PanelDirty = true; }
     if (g_LastWatchHoverId != 0 || g_LastBoardRowHov != -1) {
         g_LastWatchHoverId = 0;
@@ -1082,9 +1109,11 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
          msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL);
     if (!isMouseMsg) return false;
 
-    int mx = 0, my = 0;
     const bool isScreenCoords = (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL);
-    ScreenClientToLogical(msgHwnd, gameHwnd, lParam, isScreenCoords, mx, my);
+    const POINT mouse = MouseViewportPosition(msgHwnd, gameHwnd, lParam, isScreenCoords);
+    const float uiScale = g_UiScale.load(std::memory_order_relaxed);
+    const int mx = std::lround(mouse.x / uiScale);
+    const int my = std::lround(mouse.y / uiScale);
 
     std::lock_guard<std::mutex> lk(g_UiMutex);
     g_MouseX = mx;
@@ -1102,8 +1131,6 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
     bool btnVisible = !watchOn && g_Config.showFloatingButton.load(std::memory_order_relaxed);
     bool autoHide = watchOn && g_Config.watchBarAutoHide.load(std::memory_order_relaxed);
 
-    int bx = 0, by = 0;
-    GetButtonRect(bx, by);
     int wx = (LogicalVpW() - kWatchBarW) / 2;
 
     if (autoHide) {
@@ -1118,7 +1145,7 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
 
     bool watchVisible = watchOn && (!autoHide || g_WatchPeekRevealed);
 
-    UiRect rcBtn       = { bx, by, kEldritchBtnSize, kEldritchBtnSize };
+    const UiRect rcBtn = btnVisible ? GetButtonRect() : UiRect{};
     UiRect rcPanel     = { g_PanelX, g_PanelY, kPanelW, kPanelH };
     UiRect rcWatchFull = { wx, kWatchTopY, kWatchBarW, g_WatchActiveH };
 
@@ -1137,20 +1164,19 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
 
     int hoverBoardRow = -1;
     if (watchVisible && g_WatchListExpanded && g_WatchHasWars && !g_LastBoardTags.empty()) {
-        const int colW = 418;
-        const int colX[2] = { 12, 438 };
         for (int idx = 0; idx < static_cast<int>(g_LastBoardTags.size()); ++idx) {
-            UiRect rRow = { colX[idx % 2], kWatchBarH + 26 + (idx / 2) * 24, colW, 20 };
+            const auto rRow = WatchBoardRow(idx);
             if (g_LastBoardTags[idx] > 0 && rRow.Contains(lxW, lyW)) { hoverBoardRow = idx; break; }
         }
     }
 
     bool overPanel      = g_PanelOpen && !watchOn && rcPanel.Contains(mx, my);
-    bool overBtn        = btnVisible && !overPanel && rcBtn.Contains(mx, my);
+    bool overBtn        = btnVisible && !overPanel && rcBtn.Contains(mouse.x, mouse.y);
     bool overWatchPause = watchVisible && HasTimeControls() && kWatchRcPause.Contains(lxW, lyW);
     bool overWatchAuto  = watchVisible && HasTimeControls() && kWatchRcAuto.Contains(lxW, lyW);
     bool overWatchBoard = watchVisible && (kWatchRcText.Contains(lxW, lyW) || kWatchRcBoard.Contains(lxW, lyW));
-    bool overWatchScale = watchVisible && kWatchRcScale.Contains(lxW, lyW);
+    bool overWatchView  = watchVisible && HasWatchCounterViews() && kWatchRcView.Contains(lxW, lyW);
+    bool overWatchScale = watchVisible && kWatchRcScale.Contains(lxW, lyW) && CanScaleUnitCounters();
     bool overWatchHide  = watchVisible && kWatchRcHide.Contains(lxW, lyW);
     bool overWatchExit  = watchVisible && kWatchRcExit.Contains(lxW, lyW);
     bool overWatchCumul = watchVisible && g_WatchListExpanded && g_WatchHasWars && kWatchRcCumul.Contains(lxW, lyW);
@@ -1159,16 +1185,7 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
     if (msg == WM_MOUSEMOVE) {
         if ((g_DraggingBtn || g_DraggingPanel) && ((wParam & MK_LBUTTON) == 0)) {
             if (g_DraggingPanel) g_DraggingPanel = false;
-            if (g_DraggingBtn) {
-                if (g_BtnDraggedMoved) {
-                    PersistButtonPosNormalized(ClampBtnX(g_BtnCurX), ClampBtnY(g_BtnCurY));
-                }
-                g_DraggingBtn = false;
-                g_BtnPressed = false;
-                g_BtnCurX = -1;
-                g_BtnCurY = -1;
-                g_BtnDirty = true;
-            }
+            if (g_DraggingBtn) EndButtonDrag();
             g_OverlayOwnsLBtn = false;
         }
 
@@ -1179,24 +1196,22 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
             return true;
         }
         if (g_DraggingBtn) {
-            int dx = mx - g_BtnDragStartX;
-            int dy = my - g_BtnDragStartY;
-            if (std::abs(dx) > 3 || std::abs(dy) > 3) g_BtnDraggedMoved = true;
+            int dx = mouse.x - g_BtnDragStartX;
+            int dy = mouse.y - g_BtnDragStartY;
+            if (std::max(std::abs(dx), std::abs(dy)) > 3 * uiScale) g_BtnDraggedMoved = true;
             if (g_BtnDraggedMoved) {
-                g_BtnCurX = ClampBtnX(g_BtnStartPosX + dx);
-                g_BtnCurY = ClampBtnY(g_BtnStartPosY + dy);
+                g_BtnCurX = g_BtnStartPosX + dx;
+                g_BtnCurY = g_BtnStartPosY + dy;
             }
             return true;
         }
-        if (overBtn != g_BtnHovered) {
-            g_BtnHovered = overBtn;
-            g_BtnDirty = true;
-        }
+        g_EyeHighlight.SetHovered(overBtn);
 
         int watchHoverId = 0;
         if (watchVisible) {
             if (overWatchExit) watchHoverId = 3;
             else if (overWatchHide) watchHoverId = 6;
+            else if (overWatchView) watchHoverId = 8;
             else if (overWatchScale) watchHoverId = 2;
             else if (overWatchBoard && g_WatchHasWars) watchHoverId = 1;
             else if (overWatchAuto) watchHoverId = 5;
@@ -1234,6 +1249,15 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
         if (overWatchAuto) {
             g_OverlayOwnsLBtn = true;
             g_Config.autoUnpausePureWatch.store(!g_Config.autoUnpausePureWatch.load(std::memory_order_relaxed));
+            RequestSaveConfigAsync();
+            g_WatchBarDirty = true;
+            return true;
+        }
+        if (overWatchView) {
+            g_OverlayOwnsLBtn = true;
+            const auto current = g_Config.watchCounterView.load();
+            g_Config.watchCounterView.store(current == WatchCounterView::Grouped ? WatchCounterView::Battles :
+                current == WatchCounterView::Battles ? WatchCounterView::Detailed : WatchCounterView::Grouped);
             RequestSaveConfigAsync();
             g_WatchBarDirty = true;
             return true;
@@ -1347,15 +1371,14 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
         }
         if (overBtn) {
             g_OverlayOwnsLBtn = true;
+            g_EyeHighlight.SetHovered(true);
             g_DraggingBtn = true;
             g_BtnDraggedMoved = false;
             g_BtnPressed = true;
-            g_BtnDragStartX = mx;
-            g_BtnDragStartY = my;
-            g_BtnStartPosX = bx;
-            g_BtnStartPosY = by;
-            g_BtnCurX = bx;
-            g_BtnCurY = by;
+            g_BtnDragStartX = mouse.x;
+            g_BtnDragStartY = mouse.y;
+            g_BtnStartPosX = g_BtnCurX = rcBtn.x;
+            g_BtnStartPosY = g_BtnCurY = rcBtn.y;
             g_BtnDirty = true;
             return true;
         }
@@ -1368,19 +1391,9 @@ static bool HandleOverlayMessage(HWND msgHwnd, HWND gameHwnd, UINT msg, WPARAM w
             return true;
         }
         if (g_DraggingBtn) {
-            int finalX = ClampBtnX(g_BtnCurX);
-            int finalY = ClampBtnY(g_BtnCurY);
-            bool didMove = g_BtnDraggedMoved;
-
-            g_DraggingBtn = false;
-            g_BtnPressed = false;
-            g_BtnCurX = -1;
-            g_BtnCurY = -1;
-            g_BtnDirty = true;
-
-            if (didMove) {
-                PersistButtonPosNormalized(finalX, finalY);
-            } else {
+            EndButtonDrag();
+            g_EyeHighlight.SetHovered(overBtn);
+            if (!g_BtnDraggedMoved) {
                 g_PanelOpen = !g_PanelOpen;
                 g_LastPanelHoverId = 0;
                 if (g_PanelOpen) {
@@ -1729,7 +1742,8 @@ static HRESULT STDMETHODCALLTYPE Hook_DXGI_Present(IDXGISwapChain* pSwap, UINT S
             bool drawBtn = inMatch && !watchOn && g_Config.showFloatingButton.load(std::memory_order_relaxed);
             bool drawPanel = false;
             bool drawWatchBar = false;
-            int bx = 0, by = 0, px = 0, py = 0, watchH = kWatchBarH;
+            UiRect btn;
+            int px = 0, py = 0, watchH = kWatchBarH;
 
             {
                 std::lock_guard<std::mutex> uiLk(g_UiMutex);
@@ -1744,7 +1758,8 @@ static HRESULT STDMETHODCALLTYPE Hook_DXGI_Present(IDXGISwapChain* pSwap, UINT S
                 drawWatchBar = watchOn && (!autoHide || g_WatchPeekRevealed);
 
                 if (drawBtn) {
-                    GetButtonRect(bx, by);
+                    btn = GetButtonRect();
+                    if (g_EyeHighlight.Moving() && g_EyeHighlight.Advance(GetTickCount64())) g_BtnDirty = true;
                     if (g_BtnDirty) {
                         UploadEyeballTexture();
                         g_BtnDirty = false;
@@ -1857,8 +1872,8 @@ static HRESULT STDMETHODCALLTYPE Hook_DXGI_Present(IDXGISwapChain* pSwap, UINT S
                 }
                 if (drawBtn) {
                     g_pContext->PSSetSamplers(0, 1, &g_pSamplerLin);
-                    DrawQuad(g_pBtnSRV, vpW, vpH, std::floor(bx * uiScale), std::floor(by * uiScale),
-                             std::floor(kEldritchBtnSize * uiScale), std::floor(kEldritchBtnSize * uiScale));
+                    DrawQuad(g_pBtnSRV, vpW, vpH, static_cast<float>(btn.x), static_cast<float>(btn.y),
+                             static_cast<float>(btn.w), static_cast<float>(btn.h));
                     g_pContext->PSSetSamplers(0, 1, &smp);
                 }
                 if (drawPanel) {

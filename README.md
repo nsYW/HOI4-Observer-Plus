@@ -21,6 +21,9 @@
 
 ### 看海和恢复
 
+- 拖动眼球按钮可以调整位置，切换分辨率时保留相对位置。按钮大小跟随游戏画面高度，1080p、1440p、2160p 下分别为 30、40、60 像素。鼠标移入或移出时，外圈会在 120 毫秒内渐亮或淡出。
+- 点击顶栏兵牌倍率右侧的按钮，按 **自动聚合 → 仅战斗 → 详细显示** 循环切换。默认「自动聚合」保留远景兵牌和战斗气泡，按游戏或 Mod 原有的距离合并兵牌，不再延长模型和箭头的显示距离。「仅战斗」通过距离设置隐藏兵牌、部队模型和移动箭头，保留陆战和海战气泡，适合大规模战争。「详细显示」沿用旧版的远景细节，兵牌较多时开销更高。
+- 左键点击兵牌倍率放大一档，右键缩小一档。缩放只在看海绘制时生效，退出后各图标沿用游戏原本的大小。「仅战斗」会暂停缩放，切回其他档位后沿用上次的倍率。插件会记住视图和倍率，旧版配置无需修改。`[Settings]` 下的 `WatchCounterView` 可设为 `grouped`（默认）、`battles` 或 `detailed`。
 - 游戏内面板需要 DirectX 11。只有确认已进入观察者模式，插件才会隐藏 HUD 和启用自动继续。手动点击暂停或按空格暂停后，自动继续会等待手动恢复。
 - `ESC` 会尝试恢复原国家或观察目标，以及原先的暂停、速度、迷雾、事件、HUD 和 AI 托管状态。如果原国家无法接管，面板会提示重试。点击顶部「观察者」重试，或先选择其他国家再接管。
 - 顶栏日期跟随游戏时钟，跨天即更新。右键点击伤亡栏可切换当前战事和本局累计。伤亡从本次载入开始，每秒采样一次，退出看海后继续统计。读档前已结束的战争及两次采样间的变化可能无法还原。返回菜单、游戏状态对象更换或游戏日期回退会清空记录，数据不会写入存档。
@@ -62,6 +65,12 @@ Still stuck unable to close or toggle `script_gui` windows (Super Events, custom
 - **Drop-in Usage**: Copy [`dist/hoi4_observe+.dll`](dist/hoi4_observe+.dll) into your game's `plugins/` folder (loaded by a `version.dll` plugin loader); to build from source, clone with `git clone --recursive` and run [`build.bat`](build.bat) (powered by [`sig_engine`](https://github.com/nsYW/sig_engine) & [`engine_core`](https://github.com/nsYW/engine_core), licensed under GPL-3.0).
 
 ### Recovery and testing
+
+Drag the floating eye to reposition it. It keeps its relative position across resolution changes and measures 30, 40 or 60 pixels at 1080p, 1440p or 2160p respectively. Its highlight fades in and out over 120 ms on hover.
+
+Click the button beside the counter scale to cycle through **Grouped → Battles → Detailed**. Grouped keeps distant counters and battle bubbles visible while using the game's or mod's normal grouping, model and arrow distances. Battles hides unit counters, models and movement arrows while keeping land and naval battle bubbles. Detailed restores the previous long-range detail and can cost more in large wars.
+
+Left-click the scale to step up and right-click to step down. Scaling applies only while drawing Pure Watch. Battles suspends scaling without losing your preference. The plugin remembers both settings. Existing INIs default to `WatchCounterView=grouped` under `[Settings]`. The other values are `battles` and `detailed`.
 
 The overlay requires DirectX 11. If control cannot be restored, click the Observer badge to retry. The date follows the game clock independently of the casualty counter. Right-click the casualty bar to switch between active losses and an estimate sampled once a second since loading. Returning to the menu, replacing the game state or rewinding the game date resets the estimate. No history is written to the save.
 

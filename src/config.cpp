@@ -234,6 +234,10 @@ void LoadConfig() {
             else if (k == "UnitCounterScalePct") {
                 g_Config.unitCounterScalePct.store(SanitizeUnitCounterScalePct(std::atoi(v.c_str())));
             }
+            else if (k == "WatchCounterView") {
+                g_Config.watchCounterView.store(lower == "battles" ? WatchCounterView::Battles :
+                    lower == "detailed" ? WatchCounterView::Detailed : WatchCounterView::Grouped);
+            }
         } else if (section == "SguiAllow") {
             std::string p = ToLowerStr(line);
             size_t eq = p.find('=');
@@ -306,6 +310,9 @@ void SaveConfig() {
         int lang = g_Config.language.load();
         ofs << "Language=" << (lang == 1 ? "en" : (lang == 0 ? "zh" : "auto")) << "\n";
         ofs << "UnitCounterScalePct=" << g_Config.unitCounterScalePct.load() << "\n";
+        const auto view = g_Config.watchCounterView.load();
+        ofs << "WatchCounterView=" << (view == WatchCounterView::Battles ? "battles" :
+            view == WatchCounterView::Detailed ? "detailed" : "grouped") << "\n";
 
         if (!allowCopy.empty()) {
             ofs << "\n[SguiAllow]\n";

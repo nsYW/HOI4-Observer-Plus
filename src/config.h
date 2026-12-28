@@ -6,6 +6,8 @@
 #include <cstdint>
 
 namespace ObsPlus {
+enum class WatchCounterView { Grouped, Battles, Detailed };
+
 struct Config {
     std::atomic<bool> unlockObserverCommands{ true };
     std::atomic<bool> spoofObservedAsHumanInUi{ true };
@@ -32,6 +34,7 @@ struct Config {
     std::atomic<float> floatBtnNormY{ -1.0f };
     std::atomic<int>   language{ -1 };
     std::atomic<int>   unitCounterScalePct{ 60 };
+    std::atomic<WatchCounterView> watchCounterView{ WatchCounterView::Grouped };
 };
 
 extern Config g_Config;

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cmath>
+#include <optional>
 
 namespace ObsPlus {
 using ScriptedWinMgrUpdateFn   = void(__fastcall*)(void* pMgr);
@@ -75,10 +76,28 @@ static ChangePlayerExecFn      g_FnChangePlayerExec    = nullptr;
 static DipGetTotalCasualtiesFn g_FnDipGetCasualties    = nullptr;
 static SetGameSpeedFn          g_FnSetGameSpeed        = nullptr;
 
-static constexpr int kNumUnitFloatDefines = 9;
+// Keep the order of the cached graphics RVAs. Grouped lets the engine merge
+// stacks at the game's (or mod's) own thresholds, even on a wide overview.
+struct WatchDistance {
+    const char* name;
+    float grouped, battles, detailed;
+};
+static constexpr WatchDistance kWatchDistances[] = {
+    { "UNITS_ICONS_DISTANCE_CUTOFF",               3.5f, 0.f, 3.5f },
+    { "UNITS_DISTANCE_CUTOFF",                     1.f,  0.f, 3.5f },
+    { "UNIT_ARROW_DISTANCE_CUTOFF",                1.f,  0.f, 3.5f },
+    { "MAP_ICONS_GROUP_CAM_DISTANCE",              1.f,  1.f, 2.8f },
+    { "MAP_ICONS_STATE_GROUP_CAM_DISTANCE",        1.f,  1.f, 2.8f },
+    { "MAP_ICONS_STRATEGIC_GROUP_CAM_DISTANCE",    1.f,  1.f, 2.8f },
+    { "MAP_ICONS_COARSE_COUNTRY_GROUPING_DISTANCE", 1.f,  1.f, 2.8f },
+    { "LAND_COMBAT_DISTANCE_CUTOFF",               3.5f, 3.5f, 3.5f },
+    { "NAVAL_COMBAT_DISTANCE_CUTOFF",              3.5f, 3.5f, 3.5f },
+};
+static constexpr int kNumUnitFloatDefines = std::size(kWatchDistances);
 static float* g_pUnitFloats[kNumUnitFloatDefines] = {};
-static float  g_OrigUnitFloats[kNumUnitFloatDefines] = {};
-static bool   g_SavedOrigUnitFloats = false;
+static std::optional<WatchCounterView> g_AppliedView;
+static float g_OrigUnitFloats[kNumUnitFloatDefines] = {};
+static float g_AppliedUnitFloats[kNumUnitFloatDefines] = {};
 struct WatchState {
     int32_t player = 0, observed = 0;
     uint8_t noGui = 0, events = 0, humanAi = 0, fog = 0;
@@ -95,7 +114,6 @@ static std::atomic<bool>    g_PureWatchMode{ false };
 static std::atomic<int>     g_PendingSetSpeed{ 0 };
 static std::atomic<int32_t> g_PendingObserveTag{ 0 };
 static std::atomic<uint64_t> g_FrameId{ 0 };
-static std::atomic<bool>    g_UnitScaleWasActive{ false };
 static std::atomic<int32_t> g_LastPlayerTagBeforeObs{ 0 };
 static bool                 g_UserManualPausedInWatch = false;
 static uint64_t             g_LastAutoUnpauseMs = 0;
@@ -644,21 +662,35 @@ static bool SwitchAndVerify(int32_t player, int32_t observed) {
     return player > 0 ? p == player : (p <= 0 && o == observed);
 }
 
-static void ApplyUnitBoost(bool enable) {
-    if (g_Off.contractUnitBoost) {
-        if (!g_SavedOrigUnitFloats) {
-            for (int i = 0; i < kNumUnitFloatDefines; ++i) {
-                if (g_pUnitFloats[i]) g_OrigUnitFloats[i] = *g_pUnitFloats[i];
-            }
-            g_SavedOrigUnitFloats = true;
-        }
-        static const float kMult[kNumUnitFloatDefines] = { 3.5f, 3.5f, 3.5f, 2.8f, 2.8f, 2.8f, 2.8f, 3.5f, 3.5f };
-        for (int i = 0; i < kNumUnitFloatDefines; ++i) {
-            if (!g_pUnitFloats[i]) continue;
-            *g_pUnitFloats[i] = enable ? (g_OrigUnitFloats[i] * kMult[i]) : g_OrigUnitFloats[i];
-        }
+static bool HasMapIconRendering() {
+    return g_Off.contractMapIconScale && g_DetourGuiRenderRec.installed;
+}
+
+bool HasWatchCounterViews() {
+    return HasMapIconRendering() && g_Off.contractUnitBoost;
+}
+
+bool CanScaleUnitCounters() {
+    return HasMapIconRendering() && (!g_Off.contractUnitBoost ||
+        g_Config.watchCounterView.load(std::memory_order_relaxed) != WatchCounterView::Battles);
+}
+
+// Main thread only. Never compound multipliers on a mode switch or overwrite
+// a new value supplied by the game while changing campaigns.
+static void SetWatchDistances(std::optional<WatchCounterView> view) {
+    if (view == g_AppliedView || (view && !HasWatchCounterViews())) return;
+    for (int i = 0; i < kNumUnitFloatDefines; ++i) {
+        float* p = g_pUnitFloats[i];
+        if (!p || !std::isfinite(*p) || *p < 0.f) continue;
+        if (!g_AppliedView || *p != g_AppliedUnitFloats[i]) g_OrigUnitFloats[i] = *p;
+        const auto& d = kWatchDistances[i];
+        const float factor = !view ? 1.f : *view == WatchCounterView::Detailed ? d.detailed :
+                             *view == WatchCounterView::Battles ? d.battles : d.grouped;
+        const float target = g_OrigUnitFloats[i] * factor;
+        if (*p != target) *p = target;
+        g_AppliedUnitFloats[i] = target;
     }
-    if (!enable) g_SavedOrigUnitFloats = false;
+    g_AppliedView = view;
 }
 
 static void RestoreFlags(const WatchState& before, bool sameCampaign) {
@@ -677,7 +709,7 @@ static void RestoreFlags(const WatchState& before, bool sameCampaign) {
 
 static bool TryEnterWatch() {
     WatchState before;
-    const bool mapOnly = g_DetourGuiRenderRec.installed && g_Off.contractMapIconScale;
+    const bool mapOnly = HasMapIconRendering();
     if ((!mapOnly && !g_pbNoGui) || !SafeReadGameStateTags(before.player, before.observed)) {
         Log("Pure Watch unavailable: cannot read country or control HUD.");
         return false;
@@ -714,7 +746,6 @@ static bool TryEnterWatch() {
         *g_pbFow = 0;
         SafeRefreshFowMap();
     }
-    ApplyUnitBoost(true);
     g_LastWarScanMs = 0;
     g_WatchNotice.store(WatchNotice::None);
     g_PureWatchMode.store(true);
@@ -725,7 +756,7 @@ static bool TryEnterWatch() {
 static void LeaveWatch(bool sameCampaign) {
     if (!g_PureWatchMode.exchange(false)) return;
     g_UserManualPausedInWatch = false;
-    ApplyUnitBoost(false);
+    SetWatchDistances(std::nullopt);
     const auto& before = g_BeforeWatch;
     if (sameCampaign) {
         int32_t p = 0, o = 0;
@@ -762,59 +793,74 @@ static uint8_t* SafeGetMapIconsContainerNode() {
     }
 }
 
-static void SafeApplyUnitCounterScales(float targetScale, bool forceRestore) {
-    if (!g_ppMapIconManager || !g_Off.contractMapIconScale) return;
-    bool customScale = (std::fabs(targetScale - 1.0f) > 0.01f);
-    if (!customScale && !forceRestore) return;
+struct CounterScaleEdit {
+    float* slot;
+    float original, applied;
+};
 
+static void ScaleMapIcons(float unitScale, std::vector<CounterScaleEdit>& edits) {
+    const float combatScale = 1.f + (unitScale - 1.f) * 0.6f;
     __try {
-        auto* pMgr = reinterpret_cast<uint8_t*>(*g_ppMapIconManager);
-        if (!pMgr) return;
-        uint8_t* pBuckets = pMgr + g_Off.offMapIconBuckets;
+        auto* mgr = reinterpret_cast<uint8_t*>(*g_ppMapIconManager);
+        if (!mgr) return;
         using GetNodeFn = uint8_t*(__fastcall*)(void*);
         for (uint32_t b = 0; b < g_Off.mapIconBucketCount; ++b) {
-            uint8_t* bucket = pBuckets + static_cast<size_t>(b) * 0x18;
-            int32_t count = *reinterpret_cast<int32_t*>(bucket + 0x0C);
+            auto* bucket = mgr + g_Off.offMapIconBuckets + static_cast<size_t>(b) * 0x18;
+            const int32_t count = *reinterpret_cast<int32_t*>(bucket + 0x0C);
             if (count <= 0 || count > 8192) continue;
             auto** items = *reinterpret_cast<uint8_t***>(bucket);
             if (!items) continue;
 
-            void** firstVt = nullptr;
             for (int32_t i = 0; i < count; ++i) {
-                if (items[i]) { firstVt = *reinterpret_cast<void***>(items[i]); break; }
-            }
-            if (!firstVt) continue;
-            bool isUnitBucket = (firstVt == g_VtUnitsStack || firstVt == g_VtUnitsStackGroup);
-            bool isCombatBucket = (g_VtLandCombat && firstVt == g_VtLandCombat) ||
-                                  (g_VtNavalCombat && firstVt == g_VtNavalCombat);
-            if (!isUnitBucket && !isCombatBucket) continue;
-
-            float bucketScale = 1.0f;
-            if (customScale) {
-                if (isUnitBucket) {
-                    bucketScale = targetScale;
+                auto* icon = items[i];
+                if (!icon) continue;
+                void** type = *reinterpret_cast<void***>(icon);
+                if (!type) continue;
+                float target;
+                if (type == g_VtUnitsStack || type == g_VtUnitsStackGroup) {
+                    target = unitScale;
+                } else if (unitScale > 1.f && (type == g_VtLandCombat || type == g_VtNavalCombat)) {
+                    target = combatScale;
                 } else {
-                    bucketScale = (targetScale > 1.0f) ? (1.0f + (targetScale - 1.0f) * 0.6f) : 1.0f;
+                    continue;
                 }
-            }
 
-            for (int32_t i = 0; i < count; ++i) {
-                uint8_t* pIcon = items[i];
-                if (!pIcon) continue;
-                void* pWin = *reinterpret_cast<void**>(pIcon + 0x10);
-                if (!pWin) continue;
-                void** winVtbl = *reinterpret_cast<void***>(pWin);
-                if (!winVtbl) continue;
-                uint8_t* pNode = reinterpret_cast<GetNodeFn>(winVtbl[26])(pWin);
-                if (!pNode) continue;
-
-                float* pScale = reinterpret_cast<float*>(pNode + g_Off.offNodeScale);
-                if (std::fabs(*pScale - bucketScale) > 0.001f) {
-                    *pScale = bucketScale;
-                }
+                void* win = *reinterpret_cast<void**>(icon + 0x10);
+                if (!win) continue;
+                void** vt = *reinterpret_cast<void***>(win);
+                if (!vt || !vt[26]) continue;
+                auto* node = reinterpret_cast<GetNodeFn>(vt[26])(win);
+                if (!node) continue;
+                auto* slot = reinterpret_cast<float*>(node + g_Off.offNodeScale);
+                const float original = *slot;
+                if (!std::isfinite(original) || original <= 0.f || original == target) continue;
+                edits.push_back({slot, original, target});
+                *slot = target;
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // A partially visited list still has an undo record for every write.
+    }
+}
+
+// The engine can pool or regroup counters before the next GUI call. Undo
+// exactly this draw's edits while these nodes are still in the render pass.
+static void DrawScaledMap(GuiRenderRecursiveFn draw, void* gui, void* pos, void* root,
+                          void* clip, void* batch, void* hit1, void* hit2, float scale, int pct) {
+    static thread_local std::vector<CounterScaleEdit> edits;
+    __try {
+        ScaleMapIcons(static_cast<float>(pct) / 100.f, edits);
+        draw(gui, pos, root, clip, batch, hit1, hit2, scale);
+    } __finally {
+        while (!edits.empty()) {
+            const auto& edit = edits.back();
+            __try {
+                if (*edit.slot == edit.applied) *edit.slot = edit.original;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                // A discarded node must not prevent the remaining restores.
+            }
+            edits.pop_back();
+        }
     }
 }
 
@@ -846,7 +892,6 @@ static void ResetCampaign() {
     g_LastPlayerTagBeforeObs.store(0);
     g_WasInObserverLastFrame = false;
     g_LastObservedTagForManual = 0;
-    g_UnitScaleWasActive.store(false);
     g_PendingFlagMask.store(0);
     g_PendingSetSpeed.store(0);
     g_PendingObserveTag.store(0);
@@ -927,44 +972,19 @@ static void __fastcall Hook_CGui_RenderRecursive(
         if (GetCurrentThreadId() == g_MainThreadId.load()) ResetCampaign();
         else g_MenuSeen.store(true);
     }
-    const bool pureWatch = g_PureWatchMode.load();
-    if (!g_SnapInMatch.load() || g_MenuSeen.load() || (!pureWatch && !g_UnitScaleWasActive.load())) {
-        orig(pGui, pPos, pRoot, pClip, pBatch, pHit1, pHit2, scale);
-        return;
-    }
-
-    void* effectiveRoot = pRoot;
-    if (pGui && g_Off.contractMapIconScale) {
-        if (pRoot == (reinterpret_cast<uint8_t*>(pGui) + g_Off.offGuiMainRoot)) {
-            int effPct = GetEffectiveUnitCounterScalePct();
-            float targetScale = static_cast<float>(effPct) / 100.0f;
-            if (std::fabs(targetScale - 1.0f) > 0.01f) {
-                // The GUI root can be drawn more than once in the same update.
-                static thread_local uint64_t lastFrame = 0;
-                static thread_local int lastPct = 0;
-                const auto frame = g_FrameId.load(std::memory_order_relaxed);
-                if (frame != lastFrame || effPct != lastPct || !g_UnitScaleWasActive.load()) {
-                    SafeApplyUnitCounterScales(targetScale, false);
-                    lastFrame = frame;
-                    lastPct = effPct;
-                }
-                g_UnitScaleWasActive.store(true, std::memory_order_relaxed);
-            } else if (g_UnitScaleWasActive.load(std::memory_order_relaxed)) {
-                SafeApplyUnitCounterScales(1.0f, true);
-                g_UnitScaleWasActive.store(false, std::memory_order_relaxed);
+    if (g_SnapInMatch.load() && !g_MenuSeen.load() && g_PureWatchMode.load() &&
+        pGui && g_Off.contractMapIconScale) {
+        if (pRoot != reinterpret_cast<uint8_t*>(pGui) + g_Off.offGuiMainRoot) return;
+        if (auto* icons = SafeGetMapIconsContainerNode()) {
+            const int pct = GetEffectiveUnitCounterScalePct();
+            if (pct != 100) {
+                DrawScaledMap(orig, pGui, pPos, icons, pClip, pBatch, pHit1, pHit2, scale, pct);
+                return;
             }
-
-            if (pureWatch) {
-                if (uint8_t* pMapIconsNode = SafeGetMapIconsContainerNode()) {
-                    effectiveRoot = pMapIconsNode;
-                }
-            }
-        } else if (pureWatch) {
-            return;
+            pRoot = icons;
         }
     }
-
-    orig(pGui, pPos, effectiveRoot, pClip, pBatch, pHit1, pHit2, scale);
+    orig(pGui, pPos, pRoot, pClip, pBatch, pHit1, pHit2, scale);
 }
 
 struct RawCountryCas {
@@ -1176,6 +1196,7 @@ static void __fastcall Hook_CScriptedWindowManager_Update(void* pMgr) {
     const int gameSpeed = SafeReadGameSpeedMainThread();
 
     const bool watching = g_PureWatchMode.load(std::memory_order_relaxed);
+    if (watching) SetWatchDistances(g_Config.watchCounterView.load(std::memory_order_relaxed));
     if (watching && isPaused != g_SnapIsPaused.load()) {
         if (!isPaused) g_UserManualPausedInWatch = false;
         else if (nowMs <= g_PauseKeyUntilMs.exchange(0)) g_UserManualPausedInWatch = true;
@@ -1728,11 +1749,8 @@ static void EvaluateContracts() {
     g_Off.contractWarStats   = (g_FnDipGetCasualties != nullptr && g_Off.contractGameState &&
                                 g_Off.countryDiplomacy > 0 && g_Off.countryDiplomacy < 0x4000 &&
                                 g_Off.gsCountriesArr > 0 && g_Off.gsCountriesArr < 0x4000);
-    int okFloats = 0;
-    for (int i = 0; i < kNumUnitFloatDefines; ++i) {
-        if (g_pUnitFloats[i]) ++okFloats;
-    }
-    g_Off.contractUnitBoost = (okFloats >= 3);
+    // Battles needs all three cutoffs (icons, models and arrows).
+    g_Off.contractUnitBoost = g_pUnitFloats[0] && g_pUnitFloats[1] && g_pUnitFloats[2];
     g_Off.contractMapIconScale = (g_ppMapIconManager != nullptr) &&
                                  (g_VtUnitsStack != nullptr) &&
                                  (g_Off.offMapIconsContainer > 0 && g_Off.offMapIconsContainer < 0x2000) &&
@@ -1905,14 +1923,8 @@ bool InitHoi4Hooks() {
             }
         }
 
-        static const char* kUnitDefineNames[kNumUnitFloatDefines] = {
-            "UNITS_ICONS_DISTANCE_CUTOFF", "UNITS_DISTANCE_CUTOFF", "UNIT_ARROW_DISTANCE_CUTOFF",
-            "MAP_ICONS_GROUP_CAM_DISTANCE", "MAP_ICONS_STATE_GROUP_CAM_DISTANCE",
-            "MAP_ICONS_STRATEGIC_GROUP_CAM_DISTANCE", "MAP_ICONS_COARSE_COUNTRY_GROUPING_DISTANCE",
-            "LAND_COMBAT_DISTANCE_CUTOFF", "NAVAL_COMBAT_DISTANCE_CUTOFF"
-        };
         for (int i = 0; i < kNumUnitFloatDefines; ++i) {
-            rvas[kRvaUnitFloat0 + i] = toRva(ResolveGraphicsFloatDefine(hExe, kUnitDefineNames[i]));
+            rvas[kRvaUnitFloat0 + i] = toRva(ResolveGraphicsFloatDefine(hExe, kWatchDistances[i].name));
         }
 
         if (void** casVtbl = HookEngine::FindVTableByRtti(hExe, "CCasualtiesTrigger", 0)) {
@@ -2146,7 +2158,10 @@ bool InitHoi4Hooks() {
     g_FnDipGetCasualties    = reinterpret_cast<DipGetTotalCasualtiesFn>(fromRva(rvas[kRvaDipGetCasualties]));
     g_FnSetGameSpeed        = reinterpret_cast<SetGameSpeedFn>(fromRva(rvas[kRvaSetGameSpeed]));
     for (int i = 0; i < kNumUnitFloatDefines; ++i) {
-        g_pUnitFloats[i] = reinterpret_cast<float*>(fromRva(rvas[kRvaUnitFloat0 + i]));
+        const auto rva = rvas[kRvaUnitFloat0 + i];
+        auto* p = pe.IsDataRva(rva, sizeof(float)) ? reinterpret_cast<float*>(fromRva(rva)) : nullptr;
+        // Never apply independent multipliers to the same graphics setting.
+        g_pUnitFloats[i] = std::find(g_pUnitFloats, g_pUnitFloats + i, p) == g_pUnitFloats + i ? p : nullptr;
     }
 
     g_Off.gsPlayerTag          = offs[kOffGsPlayerTag];
@@ -2436,7 +2451,7 @@ void RequestObserveCountry(int32_t countryTag) {
 }
 
 int GetEffectiveUnitCounterScalePct() {
-    if (g_PureWatchMode.load(std::memory_order_relaxed)) {
+    if (g_PureWatchMode.load(std::memory_order_relaxed) && CanScaleUnitCounters()) {
         return g_Config.unitCounterScalePct.load(std::memory_order_relaxed);
     }
     return 100;
